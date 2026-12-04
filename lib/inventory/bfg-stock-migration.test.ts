@@ -27,6 +27,7 @@ if (/onkklullmgrdqoertngp|wpchtkfkaavcjyfgmktn|supabase\.(co|com)|pooler/i.test(
 }
 
 const migration = resolve('supabase/migrations/20261204_bfg_shared_stock_poster.sql');
+const migrationFix = resolve('supabase/migrations/20261204_bfg_post_stock_generated_qty_available.sql');
 
 function psql(statement: string): string {
   return execFileSync('psql', [url, '-X', '-q', '-v', 'ON_ERROR_STOP=1', '-t', '-A'], {
@@ -70,7 +71,7 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO anon, au
 
 CREATE TABLE profiles (id bigint PRIMARY KEY);
 CREATE TABLE products (id bigint PRIMARY KEY, profile_id bigint, name text, product_type text,
-  cost_price numeric, qty_on_hand numeric DEFAULT 0, track_lot boolean DEFAULT false, updated_at timestamptz DEFAULT now());
+  cost_price numeric(18,4), qty_on_hand numeric(18,4) DEFAULT 0, track_lot boolean DEFAULT false, updated_at timestamptz DEFAULT now());
 CREATE TABLE warehouses (id bigserial PRIMARY KEY, profile_id bigint, name text NOT NULL,
   is_default boolean DEFAULT false, metadata jsonb DEFAULT '{}'::jsonb, warehouse_type text DEFAULT 'warehouse',
   is_active boolean DEFAULT true, status text DEFAULT 'active', allow_stock boolean DEFAULT true);
@@ -78,17 +79,18 @@ CREATE TABLE containers (id bigserial PRIMARY KEY);
 CREATE TABLE stock_levels (id bigserial PRIMARY KEY,
   profile_id bigint REFERENCES profiles(id) ON DELETE CASCADE,
   product_id bigint REFERENCES products(id) ON DELETE CASCADE,
-  warehouse_id bigint, qty_on_hand numeric NOT NULL DEFAULT 0, qty_reserved numeric NOT NULL DEFAULT 0,
-  updated_at timestamptz NOT NULL DEFAULT now(), qty_available numeric, reorder_level numeric DEFAULT 0,
-  lot_number text, expiry_date date, bin_location text);
+  warehouse_id bigint, qty_on_hand numeric(18,4) NOT NULL DEFAULT 0, qty_reserved numeric(18,4) NOT NULL DEFAULT 0,
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  qty_available numeric(18,4) GENERATED ALWAYS AS (qty_on_hand - qty_reserved) STORED,
+  reorder_level numeric(18,4) DEFAULT 0, lot_number text, expiry_date date, bin_location text);
 CREATE TABLE stock_movements (id bigserial PRIMARY KEY, container_id bigint REFERENCES containers(id),
   product_id bigint REFERENCES products(id), movement_type text NOT NULL, quantity numeric NOT NULL,
   batch_number text, reference text, performed_by uuid, notes text, created_at timestamptz DEFAULT now(),
   profile_id bigint, warehouse_id bigint, from_warehouse_id bigint, to_warehouse_id bigint,
-  unit_cost numeric DEFAULT 0, reference_type text, reference_id text, created_by text, onchain_hash text,
+  unit_cost numeric(18,4) DEFAULT 0, reference_type text, reference_id text, created_by text, onchain_hash text,
   lot_number text, serial_number text, expiry_date date, gtin14 text, scan_raw text);
 CREATE TABLE inventory_lots (id bigserial PRIMARY KEY, profile_id bigint, product_id bigint, lot_number text NOT NULL,
-  expiry_date date, best_before date, manufactured_date date, qty_on_hand numeric NOT NULL DEFAULT 0,
+  expiry_date date, best_before date, manufactured_date date, qty_on_hand numeric(18,4) NOT NULL DEFAULT 0,
   warehouse_id bigint, container_id bigint, status text DEFAULT 'active', supplier_ref text, notes text,
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(), gtin14 text);
 CREATE TABLE purchase_orders (id bigserial PRIMARY KEY, po_number text UNIQUE, status text DEFAULT 'draft',
@@ -124,16 +126,17 @@ INSERT INTO purchase_orders (id, po_number, status, buyer_profile_id, items, met
 SELECT setval('purchase_orders_id_seq', 5);
 `);
 
-const applyOut = execFileSync('psql', [url, '-X', '-v', 'ON_ERROR_STOP=1', '-f', migration], {
-  encoding: 'utf8',
-  stdio: ['ignore', 'pipe', 'pipe'],
-});
-void applyOut;
-function reapply() {
-  execFileSync('psql', [url, '-X', '-q', '-v', 'ON_ERROR_STOP=1', '-f', migration], {
+function applyFile(path: string) {
+  execFileSync('psql', [url, '-X', '-q', '-v', 'ON_ERROR_STOP=1', '-f', path], {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
   });
+}
+applyFile(migration);
+applyFile(migrationFix);
+function reapply() {
+  applyFile(migration);
+  applyFile(migrationFix);
 }
 
 const post = (args: string) => j(`SELECT public.bfg_post_stock(${args})::text;`);
@@ -154,6 +157,16 @@ test('anon and authenticated cannot execute the functions; service_role can', ()
   }
 });
 
+test('qty_available is generated; writing it is refused; the poster never writes it', () => {
+  const att = psql(`SELECT a.attgenerated FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+    WHERE c.relname = 'stock_levels' AND a.attname = 'qty_available';`);
+  assert.equal(att, 's');
+  assert.match(psqlErr(`INSERT INTO stock_levels (profile_id, product_id, warehouse_id, qty_on_hand, qty_reserved, qty_available) VALUES (102, 2, 4, 1, 0, 1);`), /428C9|generated column/i);
+  const src = psql(`SELECT pg_get_functiondef(p.oid) FROM pg_proc p WHERE p.proname = 'bfg_post_stock' AND p.pronamespace = 'public'::regnamespace;`);
+  assert.doesNotMatch(src, /INSERT INTO public\.stock_levels \([^;]*qty_available/);
+  assert.doesNotMatch(src, /qty_available\s*=\s*v_next/);
+});
+
 test('receive creates the level, the movement and the product roll-up', () => {
   const r = post(`p_profile_id => 102, p_product_id => 2, p_warehouse_id => 4, p_qty => 100, p_movement_type => 'receive', p_actor => 'test', p_idempotency_key => 'k-receive-1', p_reference => 'MANUAL'`);
   assert.equal(r.ok, true);
@@ -161,7 +174,8 @@ test('receive creates the level, the movement and the product roll-up', () => {
   assert.equal(Number(r.qty_on_hand), 100);
   assert.equal(Number(r.qty_available), 100);
   assert.equal(psql(`SELECT qty_on_hand::int FROM products WHERE id = 2;`), '100');
-  assert.equal(psql(`SELECT unit_cost::text || ',' || created_by || ',' || length(onchain_hash) FROM stock_movements WHERE id = ${r.movement_id};`), '26.52,test,64');
+  assert.equal(Number(psql(`SELECT unit_cost FROM stock_movements WHERE id = ${r.movement_id};`)), 26.52);
+  assert.equal(psql(`SELECT created_by || ',' || length(onchain_hash) FROM stock_movements WHERE id = ${r.movement_id};`), 'test,64');
 });
 
 test('same idempotency key replays without posting again', () => {
