@@ -41,7 +41,7 @@ export function buildReceiveForm(po: {
   metadata?: unknown;
 }, now: Date = new Date()): ReceiveForm {
   const got = receivedByLineFromMeta(po.metadata);
-  const stamp = now.toISOString().replace(/[-:TZ.]/g, '').slice(0, 12);
+  const stamp = now.toISOString().replace(/\D/g, '').slice(0, 12);
   return {
     receiptRef: `GRN-${po.id}-${stamp}`,
     warehouseId: '',

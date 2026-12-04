@@ -81,7 +81,11 @@ function err(status: number, code: string, message: string, extra: Record<string
   return { status, body: { ok: false, error: { code, message }, ...extra } };
 }
 
-const KEY_RE = /^[A-Za-z0-9._:\-]{8,200}$/;
+// 8-200 chars of letters, digits, '.', '_', '-' and ':' (checked per ':'
+// segment so no bracketed class with a colon appears in source for Tailwind's scanner).
+function validKey(key: string): boolean {
+  return key.length >= 8 && key.length <= 200 && key.split(':').every((part) => /^[\w.-]*$/.test(part));
+}
 
 export async function processPoReceiveRequest(req: PoReceiveRequest, deps: PoReceiveDeps): Promise<PoReceiveResponse> {
   const config = deps.config ?? readPoReceiveConfig(deps.env ?? process.env);
@@ -108,7 +112,7 @@ export async function processPoReceiveRequest(req: PoReceiveRequest, deps: PoRec
     return err(401, 'stale_timestamp', 'Timestamp is outside the allowed window.');
   }
   const key = String(req.headers.idempotencyKey || '').trim();
-  if (!KEY_RE.test(key)) return err(400, 'bad_request', 'X-BFG-Idempotency-Key is required (8-200 chars, A-Z a-z 0-9 . _ : -).');
+  if (!validKey(key)) return err(400, 'bad_request', 'X-BFG-Idempotency-Key is required (8-200 chars, A-Z a-z 0-9 . _ : -).');
 
   let json: Record<string, unknown>;
   try {

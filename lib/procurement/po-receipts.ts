@@ -140,7 +140,7 @@ export function validateReceivePoInput(input: ReceivePoInput): string | null {
 
 /** A receipt reference when the caller has none (GRN-<po>-<yyyymmddhhmmss>). */
 export function defaultReceiptRef(poId: number, at: Date = new Date()): string {
-  const stamp = at.toISOString().replace(/[-:TZ.]/g, '').slice(0, 14);
+  const stamp = at.toISOString().replace(/\D/g, '').slice(0, 14);
   return `GRN-${poId}-${stamp}`;
 }
 
