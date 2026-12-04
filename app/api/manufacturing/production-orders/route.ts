@@ -301,6 +301,7 @@ export async function PATCH(request: NextRequest) {
           body.lot_number != null ? String(body.lot_number) : undefined,
         expiryDate:
           body.expiry_date != null ? String(body.expiry_date).slice(0, 10) : undefined,
+        actor: gate.userId,
       });
     }
 
@@ -351,6 +352,7 @@ async function postProductionStock(opts: {
   warehouseId?: number | null;
   lotNumber?: string;
   expiryDate?: string;
+  actor?: string | null;
 }) {
   const productId = Number(opts.order.product_id);
   const bomId = Number(opts.order.bom_id);
@@ -399,6 +401,9 @@ async function postProductionStock(opts: {
         referenceType: 'production_order',
         referenceId: Number(opts.order.id),
         notes: `Produce consume BOM ${bomId}`,
+        createdBy: opts.actor || null,
+        // One consume per component per production order, even on a retried complete.
+        idempotencyKey: `mfg:${opts.order.id}:consume:${comp}`,
       });
       if (!consumed.ok) warnings.push(consumed.error);
     }
@@ -419,6 +424,8 @@ async function postProductionStock(opts: {
     referenceType: 'production_order',
     referenceId: Number(opts.order.id),
     notes: `Produce FG ${productId}`,
+    createdBy: opts.actor || null,
+    idempotencyKey: `mfg:${opts.order.id}:produce`,
   });
   if (!produced.ok) warnings.push(produced.error);
   return { ok: produced.ok, warehouseId, lot, warnings };

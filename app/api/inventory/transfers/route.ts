@@ -2,6 +2,11 @@ import { NextRequest, NextResponse } from 'next/server';
 import { randomBytes } from 'crypto';
 import { getSupabaseServer } from '@/lib/supabase/server-client';
 import { hashMovement } from '@/lib/inventory/hash';
+import {
+  cancelRestockTransferLine,
+  receiveTransferLine,
+  shipTransferLine,
+} from '@/lib/inventory/transfer-order-stock';
 import { hasQaHold, qaHoldErrorPayload } from '@/lib/quality/holds';
 import { requireCompanyAccess, legacyPrivyFrom, requireVerifiedUser } from '@/lib/auth/api-auth';
 
@@ -85,52 +90,6 @@ function physicalEndpoint(w?: {
     address,
     name: w?.name || null,
   };
-}
-
-async function getStockQty(
-  supabase: ReturnType<typeof getSupabaseServer>,
-  companyId: number,
-  productId: number,
-  warehouseId: number
-) {
-  const { data } = await supabase
-    .from('stock_levels')
-    .select('*')
-    .eq('profile_id', companyId)
-    .eq('product_id', productId)
-    .eq('warehouse_id', warehouseId)
-    .maybeSingle();
-  return data;
-}
-
-async function setStockQty(
-  supabase: ReturnType<typeof getSupabaseServer>,
-  companyId: number,
-  productId: number,
-  warehouseId: number,
-  nextQty: number,
-  now: string
-) {
-  const existing = await getStockQty(supabase, companyId, productId, warehouseId);
-  if (existing) {
-    await supabase
-      .from('stock_levels')
-      .update({ qty_on_hand: nextQty, updated_at: now })
-      .eq('id', existing.id);
-    return existing.id as number;
-  }
-  const { data } = await supabase
-    .from('stock_levels')
-    .insert({
-      profile_id: companyId,
-      product_id: productId,
-      warehouse_id: warehouseId,
-      qty_on_hand: nextQty,
-      updated_at: now,
-    })
-    .select('id')
-    .single();
-  return data?.id as number | undefined;
 }
 
 async function enrichOrder(
@@ -442,7 +401,6 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ error: 'Already shipped' }, { status: 409 });
       }
 
-      const fromId = Number(order.from_warehouse_id);
       const shipLines = (body.lines as LineInput[] | undefined) || lines || [];
 
       // QA release gate — block ship when lots have open/failed inspections
@@ -521,21 +479,29 @@ export async function POST(request: NextRequest) {
         );
         if (!productId || qty <= 0) continue;
 
-        const stock = await getStockQty(supabase, companyId, productId, fromId);
-        const onHand = Number(stock?.qty_on_hand || 0);
-        if (onHand + 0.0001 < qty && !body.allowNegative) {
+        const shipped = await shipTransferLine({
+          companyId,
+          order,
+          lineId: lineId ?? `p${productId}`,
+          productId,
+          qty,
+          lotNumber: (existing as { lot_number?: string }).lot_number || null,
+          notes: body.ship_notes || `Shipped ${order.transfer_number}`,
+          actor: _gate.userId,
+        });
+        if (!shipped.ok) {
           return NextResponse.json(
             {
-              error: `Insufficient stock for product #${productId} at source (have ${onHand}, need ${qty})`,
+              error: `${shipped.error} — product #${productId} at source`,
+              code: shipped.code,
               product_id: productId,
-              available: onHand,
+              available: shipped.detail?.qty_on_hand ?? null,
               needed: qty,
+              retry_safe: true,
             },
-            { status: 409 }
+            { status: shipped.status }
           );
         }
-
-        await setStockQty(supabase, companyId, productId, fromId, onHand - qty, now);
 
         if (lineId) {
           await supabase
@@ -543,31 +509,6 @@ export async function POST(request: NextRequest) {
             .update({ qty_shipped: qty, updated_at: now })
             .eq('id', lineId);
         }
-
-        const shipHash = hashMovement({
-          profileId: companyId,
-          productId,
-          movementType: 'transfer_ship',
-          quantity: qty,
-          at: now,
-          reference: order.transfer_number,
-        });
-
-        await supabase.from('stock_movements').insert({
-          profile_id: companyId,
-          product_id: productId,
-          warehouse_id: fromId,
-          from_warehouse_id: fromId,
-          to_warehouse_id: order.to_warehouse_id,
-          movement_type: 'transfer_ship',
-          quantity: -qty,
-          reference_type: 'stock_transfer_order',
-          reference_id: String(order.id),
-          notes: body.ship_notes || `Shipped ${order.transfer_number}`,
-          lot_number: (existing as { lot_number?: string }).lot_number || null,
-          onchain_hash: shipHash,
-          created_at: now,
-        });
       }
 
       const shipHash = hashMovement({
@@ -622,7 +563,6 @@ export async function POST(request: NextRequest) {
         );
       }
 
-      const toId = Number(order.to_warehouse_id);
       const receiveInputs = (body.lines as LineInput[] | undefined) || [];
 
       for (const existing of lines || []) {
@@ -639,40 +579,30 @@ export async function POST(request: NextRequest) {
         if (qty <= 0) continue;
 
         const productId = Number(existing.product_id);
-        const stock = await getStockQty(supabase, companyId, productId, toId);
-        const onHand = Number(stock?.qty_on_hand || 0);
-        await setStockQty(supabase, companyId, productId, toId, onHand + qty, now);
-
-        const newReceived = already + qty;
-        await supabase
-          .from('stock_transfer_lines')
-          .update({ qty_received: newReceived, updated_at: now })
-          .eq('id', existing.id);
-
-        const recvHash = hashMovement({
-          profileId: companyId,
+        const received = await receiveTransferLine({
+          companyId,
+          order,
+          lineId: existing.id,
           productId,
-          movementType: 'transfer_receive',
-          quantity: qty,
-          at: now,
-          reference: order.transfer_number,
-        });
-
-        await supabase.from('stock_movements').insert({
-          profile_id: companyId,
-          product_id: productId,
-          warehouse_id: toId,
-          from_warehouse_id: order.from_warehouse_id,
-          to_warehouse_id: toId,
-          movement_type: 'transfer_receive',
-          quantity: qty,
-          reference_type: 'stock_transfer_order',
-          reference_id: String(order.id),
+          qty,
+          alreadyReceived: already,
+          lotNumber: existing.lot_number || null,
           notes: body.receive_notes || `Received ${order.transfer_number}`,
-          lot_number: existing.lot_number || null,
-          onchain_hash: recvHash,
-          created_at: now,
+          actor: _gate.userId,
         });
+        if (!received.ok) {
+          return NextResponse.json(
+            { error: received.error, code: received.code, product_id: productId, retry_safe: true },
+            { status: received.status }
+          );
+        }
+
+        if (!received.idempotent_replay) {
+          await supabase
+            .from('stock_transfer_lines')
+            .update({ qty_received: already + qty, updated_at: now })
+            .eq('id', existing.id);
+        }
       }
 
       const { data: refreshedLines } = await supabase
@@ -723,36 +653,27 @@ export async function POST(request: NextRequest) {
 
       // If already shipped, restock source with unreceived shipped qty
       if (['in_transit', 'shipped', 'partially_received'].includes(String(order.status))) {
-        const fromId = Number(order.from_warehouse_id);
         for (const l of lines || []) {
           const shipped = Number(l.qty_shipped || 0);
           const received = Number(l.qty_received || 0);
           const restock = Math.max(0, shipped - received);
           if (restock <= 0) continue;
           const productId = Number(l.product_id);
-          const stock = await getStockQty(supabase, companyId, productId, fromId);
-          const onHand = Number(stock?.qty_on_hand || 0);
-          await setStockQty(supabase, companyId, productId, fromId, onHand + restock, now);
-
-          await supabase.from('stock_movements').insert({
-            profile_id: companyId,
-            product_id: productId,
-            warehouse_id: fromId,
-            movement_type: 'transfer_cancel',
-            quantity: restock,
-            reference_type: 'stock_transfer_order',
-            reference_id: String(order.id),
-            notes: `Cancel restock ${order.transfer_number}`,
-            onchain_hash: hashMovement({
-              profileId: companyId,
-              productId,
-              movementType: 'transfer_cancel',
-              quantity: restock,
-              at: now,
-              reference: order.transfer_number,
-            }),
-            created_at: now,
+          const restocked = await cancelRestockTransferLine({
+            companyId,
+            order,
+            lineId: l.id,
+            productId,
+            qty: restock,
+            lotNumber: l.lot_number || null,
+            actor: _gate.userId,
           });
+          if (!restocked.ok) {
+            return NextResponse.json(
+              { error: restocked.error, code: restocked.code, product_id: productId, retry_safe: true },
+              { status: restocked.status }
+            );
+          }
         }
       }
 

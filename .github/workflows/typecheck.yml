@@ -290,6 +290,44 @@ jobs:
           npx --yes tsx lib/accounting/account-totals.test.ts
           npx --yes tsx lib/accounting/management-pack.test.ts
           npx --yes tsx lib/accounting/vat201.test.ts
+      - name: Shared stock poster + PO goods receipt tests
+        run: |
+          set -euo pipefail
+          npx --yes tsx lib/inventory/post-stock.test.ts
+          npx --yes tsx lib/procurement/po-receipts.test.ts
+          npx --yes tsx lib/bfg-po-receive/bfg-po-receive.test.ts
+          npx --yes tsx lib/inventory/brief22-stock.test.ts
+          npx --yes tsx lib/portals/brief24-fulfilment.test.ts
+
+  stock-poster-migration:
+    name: shared stock poster migration (Postgres 17)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: stockposter
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d stockposter"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install psql
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+      - name: Apply the migration to a throwaway Postgres and run its tests
+        env:
+          BFG_STOCK_MIGRATION_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/stockposter
+        run: npx --yes tsx lib/inventory/bfg-stock-migration.test.ts
 
   trade-portal-db:
     name: trade portal Postgres

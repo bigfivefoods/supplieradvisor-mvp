@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseServer } from '@/lib/supabase/server-client';
-import { hashMovement } from '@/lib/inventory/hash';
+import { receiveTransferLine, shipTransferLine } from '@/lib/inventory/transfer-order-stock';
 import { requireCompanyAccess, legacyPrivyFrom, requireVerifiedUser } from '@/lib/auth/api-auth';
 
 /**
@@ -17,47 +17,6 @@ function appBase(request: NextRequest) {
     request.nextUrl.origin ||
     'https://www.supplieradvisor.com'
   ).replace(/\/$/, '');
-}
-
-async function getStockQty(
-  supabase: ReturnType<typeof getSupabaseServer>,
-  companyId: number,
-  productId: number,
-  warehouseId: number
-) {
-  const { data } = await supabase
-    .from('stock_levels')
-    .select('*')
-    .eq('profile_id', companyId)
-    .eq('product_id', productId)
-    .eq('warehouse_id', warehouseId)
-    .maybeSingle();
-  return data;
-}
-
-async function setStockQty(
-  supabase: ReturnType<typeof getSupabaseServer>,
-  companyId: number,
-  productId: number,
-  warehouseId: number,
-  nextQty: number,
-  now: string
-) {
-  const existing = await getStockQty(supabase, companyId, productId, warehouseId);
-  if (existing) {
-    await supabase
-      .from('stock_levels')
-      .update({ qty_on_hand: nextQty, updated_at: now })
-      .eq('id', existing.id);
-    return;
-  }
-  await supabase.from('stock_levels').insert({
-    profile_id: companyId,
-    product_id: productId,
-    warehouse_id: warehouseId,
-    qty_on_hand: nextQty,
-    updated_at: now,
-  });
 }
 
 async function logEvent(
@@ -270,51 +229,35 @@ export async function POST(request: NextRequest) {
       }
 
       if (order.status === 'draft') {
-        const fromId = Number(order.from_warehouse_id);
         for (const l of lines || []) {
           const productId = Number(l.product_id);
           const qty = Math.abs(Number(l.qty_requested || 0));
           if (!productId || qty <= 0) continue;
 
-          const stock = await getStockQty(supabase, companyId, productId, fromId);
-          const onHand = Number(stock?.qty_on_hand || 0);
-          if (onHand + 0.0001 < qty && !body.allowNegative) {
+          const shipped = await shipTransferLine({
+            companyId,
+            order,
+            lineId: l.id,
+            productId,
+            qty,
+            lotNumber: l.lot_number || null,
+            notes: `Driver pickup ${order.public_token || order.id}`,
+            actor: `driver:${driverName || driverPhone || 'unknown'}`,
+          });
+          if (!shipped.ok) {
             return NextResponse.json(
               {
-                error: `Insufficient stock for ${l.product_name || productId} (have ${onHand}, need ${qty})`,
+                error: `${shipped.error} — ${l.product_name || productId}`,
+                code: shipped.code,
+                retry_safe: true,
               },
-              { status: 409 }
+              { status: shipped.status }
             );
           }
-          await setStockQty(supabase, companyId, productId, fromId, onHand - qty, now);
           await supabase
             .from('stock_transfer_lines')
             .update({ qty_shipped: qty, updated_at: now })
             .eq('id', l.id);
-
-          await supabase.from('stock_movements').insert({
-            profile_id: companyId,
-            product_id: productId,
-            warehouse_id: fromId,
-            from_warehouse_id: fromId,
-            to_warehouse_id: order.to_warehouse_id,
-            movement_type: 'transfer_ship',
-            quantity: -qty,
-            reference_type: 'stock_transfer_order',
-            reference_id: String(order.id),
-            notes: `Driver pickup ${order.public_token || order.id}`,
-            lot_number: l.lot_number || null,
-            created_by: driverName || driverPhone || 'driver',
-            onchain_hash: hashMovement({
-              profileId: companyId,
-              productId,
-              movementType: 'transfer_ship_driver',
-              quantity: qty,
-              at: now,
-              reference: order.public_token || String(order.id),
-            }),
-            created_at: now,
-          });
         }
       }
 
@@ -439,7 +382,6 @@ export async function POST(request: NextRequest) {
         );
       }
 
-      const toId = Number(order.to_warehouse_id);
       const receiveInputs = (body.lines as Array<{ id?: number; product_id?: number; qty_received?: number }> | undefined) || [];
 
       for (const existing of lines || []) {
@@ -454,38 +396,30 @@ export async function POST(request: NextRequest) {
         if (qty <= 0) continue;
 
         const productId = Number(existing.product_id);
-        const stock = await getStockQty(supabase, companyId, productId, toId);
-        const onHand = Number(stock?.qty_on_hand || 0);
-        await setStockQty(supabase, companyId, productId, toId, onHand + qty, now);
-
-        await supabase
-          .from('stock_transfer_lines')
-          .update({ qty_received: already + qty, updated_at: now })
-          .eq('id', existing.id);
-
-        await supabase.from('stock_movements').insert({
-          profile_id: companyId,
-          product_id: productId,
-          warehouse_id: toId,
-          from_warehouse_id: order.from_warehouse_id,
-          to_warehouse_id: toId,
-          movement_type: 'transfer_receive',
-          quantity: qty,
-          reference_type: 'stock_transfer_order',
-          reference_id: String(order.id),
+        const received = await receiveTransferLine({
+          companyId,
+          order,
+          lineId: existing.id,
+          productId,
+          qty,
+          alreadyReceived: already,
+          lotNumber: existing.lot_number || null,
           notes: `Driver deliver ${order.public_token || order.id}`,
-          lot_number: existing.lot_number || null,
-          created_by: driverName || driverPhone || 'driver',
-          onchain_hash: hashMovement({
-            profileId: companyId,
-            productId,
-            movementType: 'transfer_receive_driver',
-            quantity: qty,
-            at: now,
-            reference: order.public_token || String(order.id),
-          }),
-          created_at: now,
+          actor: `driver:${driverName || driverPhone || 'unknown'}`,
         });
+        if (!received.ok) {
+          return NextResponse.json(
+            { error: received.error, code: received.code, retry_safe: true },
+            { status: received.status }
+          );
+        }
+
+        if (!received.idempotent_replay) {
+          await supabase
+            .from('stock_transfer_lines')
+            .update({ qty_received: already + qty, updated_at: now })
+            .eq('id', existing.id);
+        }
       }
 
       const { data: refreshedLines } = await supabase

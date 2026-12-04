@@ -90,7 +90,7 @@ export async function POST(request: NextRequest) {
     const lotNumber = body.lot_number || parsed.lot || null;
     const serialNumber = body.serial_number || parsed.serial || null;
     const expiryDate = body.expiry_date || parsed.expiry || null;
-    const warehouseId = body.warehouseId != null ? Number(body.warehouseId) : null;
+    let warehouseId = body.warehouseId != null ? Number(body.warehouseId) : null;
     const containerId = body.containerId != null ? Number(body.containerId) : null;
     const now = new Date().toISOString();
 
@@ -105,6 +105,22 @@ export async function POST(request: NextRequest) {
 
     const productId = Number(product.id);
     let nextQty = qty;
+    if (!Number.isFinite(qty) || qty <= 0) {
+      return NextResponse.json({ error: 'quantity must be positive' }, { status: 400 });
+    }
+    const { postStock, recordContainerMovement, defaultWarehouseId } = await import(
+      '@/lib/inventory/post-stock'
+    );
+    const onchainHash = hashMovement({
+      profileId: companyId,
+      productId,
+      movementType: 'receive_scan',
+      quantity: qty,
+      at: now,
+      reference: raw.slice(0, 64),
+    });
+    let movement: Record<string, unknown> | null = null;
+    let idempotentReplay = false;
 
     if (containerId) {
       // Receive into container inventory
@@ -140,45 +156,62 @@ export async function POST(request: NextRequest) {
         });
         nextQty = qty;
       }
+      movement = await recordContainerMovement({
+        profileId: companyId,
+        productId,
+        containerId,
+        movementType: 'receive',
+        quantity: qty,
+        notes: body.notes || 'QR/barcode scan receive',
+        lotNumber,
+        serialNumber,
+        expiryDate,
+        gtin14: parsed.gtin14 || null,
+        scanRaw: raw,
+        onchainHash,
+        createdBy: _gate.userId,
+      });
     } else {
-      // Warehouse stock_levels
-      let q = supabase
-        .from('stock_levels')
-        .select('*')
-        .eq('profile_id', companyId)
-        .eq('product_id', productId);
-      if (warehouseId) q = q.eq('warehouse_id', warehouseId);
-      else q = q.is('warehouse_id', null);
-      const { data: level } = await q.maybeSingle();
-
-      if (level) {
-        nextQty = Number(level.qty_on_hand || 0) + qty;
-        await supabase
-          .from('stock_levels')
-          .update({
-            qty_on_hand: nextQty,
-            lot_number: lotNumber || level.lot_number,
-            expiry_date: expiryDate || level.expiry_date,
-            updated_at: now,
-          })
-          .eq('id', level.id);
-      } else {
-        await supabase.from('stock_levels').insert({
-          profile_id: companyId,
-          product_id: productId,
-          warehouse_id: warehouseId,
-          qty_on_hand: qty,
-          reorder_level: product.reorder_level || 0,
-          lot_number: lotNumber,
-          expiry_date: expiryDate,
-          updated_at: now,
-        });
-        nextQty = qty;
+      // Warehouse stock: the shared poster (level, movement, lot ledger, product roll-up)
+      if (!warehouseId || !Number.isFinite(warehouseId)) {
+        warehouseId = await defaultWarehouseId(companyId);
       }
+      if (!warehouseId) {
+        return NextResponse.json(
+          { error: 'Choose a warehouse to receive into', code: 'BFG_INVALID_ARGUMENT' },
+          { status: 400 }
+        );
+      }
+      const posted = await postStock({
+        profileId: companyId,
+        productId,
+        warehouseId,
+        movementType: 'receive',
+        quantity: qty,
+        lotNumber,
+        expiryDate,
+        serialNumber,
+        gtin14: parsed.gtin14 || null,
+        scanRaw: raw,
+        reference: raw.slice(0, 64),
+        referenceType: 'scan',
+        notes: body.notes || 'QR/barcode scan receive',
+        createdBy: _gate.userId,
+        idempotencyKey: String(body.idempotency_key || '').trim() || null,
+      });
+      if (!posted.ok) {
+        return NextResponse.json(
+          { error: posted.error, code: posted.code, detail: posted.detail },
+          { status: posted.status }
+        );
+      }
+      nextQty = posted.qty_on_hand;
+      idempotentReplay = posted.idempotent_replay;
+      movement = { id: posted.movement_id, movement_type: 'receive', quantity: posted.movement_qty };
     }
 
-    // Lot pedigree
-    if (lotNumber) {
+    // Lot pedigree for container receives (warehouse lots are kept by the poster)
+    if (lotNumber && containerId) {
       const { data: lot } = await supabase
         .from('inventory_lots')
         .select('*')
@@ -192,7 +225,6 @@ export async function POST(request: NextRequest) {
           .update({
             qty_on_hand: Number(lot.qty_on_hand || 0) + qty,
             expiry_date: expiryDate || lot.expiry_date,
-            warehouse_id: warehouseId || lot.warehouse_id,
             container_id: containerId || lot.container_id,
             gtin14: parsed.gtin14 || lot.gtin14,
             updated_at: now,
@@ -205,7 +237,6 @@ export async function POST(request: NextRequest) {
           lot_number: lotNumber,
           expiry_date: expiryDate,
           qty_on_hand: qty,
-          warehouse_id: warehouseId,
           container_id: containerId,
           gtin14: parsed.gtin14 || product.gtin14 || null,
           status: 'active',
@@ -248,36 +279,6 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    const onchainHash = hashMovement({
-      profileId: companyId,
-      productId,
-      movementType: 'receive_scan',
-      quantity: qty,
-      at: now,
-      reference: raw.slice(0, 64),
-    });
-
-    const { data: movement } = await supabase
-      .from('stock_movements')
-      .insert({
-        profile_id: companyId,
-        product_id: productId,
-        warehouse_id: warehouseId,
-        container_id: containerId,
-        movement_type: 'receive',
-        quantity: qty,
-        notes: body.notes || 'QR/barcode scan receive',
-        lot_number: lotNumber,
-        serial_number: serialNumber,
-        expiry_date: expiryDate,
-        gtin14: parsed.gtin14 || null,
-        scan_raw: raw,
-        onchain_hash: onchainHash,
-        created_at: now,
-      })
-      .select('*')
-      .single();
-
     return NextResponse.json({
       success: true,
       action: 'receive',
@@ -290,6 +291,7 @@ export async function POST(request: NextRequest) {
       serial_number: serialNumber,
       expiry_date: expiryDate,
       movement,
+      idempotent_replay: idempotentReplay,
       onchain_hash: onchainHash,
       next:
         qaWarning != null

@@ -51,6 +51,11 @@ export const PO_STATUSES = [
   'paid',
   'completed',
   'cancelled',
+  // goods receipt (bfg_receive_po / bfg_close_po_short); purchase_orders.status is plain text
+  'partially_received',
+  'received',
+  'over_received',
+  'closed_short',
 ] as const;
 
 export type PoStatus = (typeof PO_STATUSES)[number];
@@ -88,6 +93,11 @@ export const SRM_BUYER_PO_TRANSITIONS: Record<string, string[]> = {
   funded: ['completed', 'cancelled'],
   invoiced: ['completed', 'cancelled'],
   paid: ['completed'],
+  // receipt statuses are set by goods receipts / close short, not by hand
+  partially_received: ['completed'],
+  received: ['completed'],
+  over_received: ['completed'],
+  closed_short: ['completed'],
   completed: [],
   cancelled: [],
 };
@@ -114,6 +124,14 @@ export function poStatusBadgeClass(status?: string | null): string {
       return 'bg-emerald-100 text-emerald-800';
     case 'cancelled':
       return 'bg-red-100 text-red-800';
+    case 'partially_received':
+      return 'bg-cyan-100 text-cyan-900';
+    case 'received':
+      return 'bg-teal-100 text-teal-800';
+    case 'over_received':
+      return 'bg-orange-100 text-orange-900';
+    case 'closed_short':
+      return 'bg-stone-200 text-stone-800';
     default:
       return 'bg-neutral-100 text-neutral-600';
   }

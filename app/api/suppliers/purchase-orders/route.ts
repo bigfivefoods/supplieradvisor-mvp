@@ -811,7 +811,11 @@ export async function POST(request: NextRequest) {
  *       delivered_quantity?, damaged_quantity?, order_quantity?, supplier_wallet?,
  *       business_unit_id?, work_center_id?, work_station_id?, asset_id?, cost_category?,
  *       cost_allocations?,
- *       action?: 'receive_inventory' | 'allocate_cost' | 'post_accept_books', warehouseId?
+ *       action?: 'receive_inventory' | 'close_short' | 'allocate_cost' | 'post_accept_books', warehouseId?
+ *       receive_inventory: lines?[{line_index, received_qty, lot_number?, production_date?,
+ *         expiry_date?, variance_reason?, product_id?}], receipt_ref?, received_at?, notes?,
+ *         idempotency_key? (or Idempotency-Key header), dry_run?
+ *       close_short: reason
  *       related_invoice_number?: string (links an already-issued sale for COGS on accept)
  */
 export async function PATCH(request: NextRequest) {
@@ -853,28 +857,45 @@ export async function PATCH(request: NextRequest) {
       const { receivePurchaseOrderToInventory } = await import(
         '@/lib/procurement/receive-from-po'
       );
+      const { parseReceiptLinesBody } = await import('@/lib/procurement/po-receipts');
+      const parsedLines = parseReceiptLinesBody(body.lines);
+      if (parsedLines.error) {
+        return NextResponse.json({ error: parsedLines.error, code: 'BFG_INVALID_ARGUMENT' }, { status: 400 });
+      }
       const result = await receivePurchaseOrderToInventory({
         companyId,
         poId: id,
         warehouseId: body.warehouseId != null ? Number(body.warehouseId) : null,
         createMissingProducts: body.createMissingProducts !== false,
+        // Per-line actual quantities (goods receipt). Without lines: receive what is still open.
+        lines: parsedLines.lines,
         deliveredQuantity:
-          body.delivered_quantity != null
-            ? Number(body.delivered_quantity)
-            : po.delivered_quantity != null
-              ? Number(po.delivered_quantity)
+          parsedLines.lines.length
+            ? null
+            : body.delivered_quantity != null
+              ? Number(body.delivered_quantity)
               : null,
+        receiptRef: body.receipt_ref != null ? String(body.receipt_ref) : null,
+        receivedAt: body.received_at != null ? String(body.received_at) : null,
+        notes: body.notes != null ? String(body.notes) : null,
+        idempotencyKey:
+          (body.idempotency_key != null ? String(body.idempotency_key) : null) ||
+          request.headers.get('idempotency-key'),
+        actor: member.userId ? String(member.userId) : null,
+        source: 'supplieradvisor',
+        dryRun: body.dry_run === true,
       });
       if (!result.ok && !result.alreadyReceived) {
         return NextResponse.json(
           {
             error: result.error || 'Receive failed',
+            code: result.code,
             warnings: result.warnings,
             receivedLines: result.receivedLines,
             skippedLines: result.skippedLines,
             createdProducts: result.createdProducts,
           },
-          { status: 400 }
+          { status: result.status && result.status >= 400 ? result.status : 400 }
         );
       }
       if (result.alreadyReceived) {
@@ -887,6 +908,9 @@ export async function PATCH(request: NextRequest) {
           },
           { status: 409 }
         );
+      }
+      if (result.receipt?.dry_run) {
+        return NextResponse.json({ success: true, dry_run: true, receive: result });
       }
       await logActivity({
         profile_id: companyId,
@@ -937,6 +961,42 @@ export async function PATCH(request: NextRequest) {
         purchaseOrder: hidePoPayee((refreshed || po || {}) as Record<string, unknown>),
         costAllocation: costAlloc,
         acceptBooks,
+      });
+    }
+
+    // Close a PO short: no more goods expected on open lines.
+    if (action === 'close_short') {
+      const { closePoShort } = await import('@/lib/procurement/po-receipts');
+      const closed = await closePoShort({
+        companyId,
+        poId: id,
+        actor: member.userId ? String(member.userId) : 'supplieradvisor:system',
+        reason: String(body.reason || body.close_short_reason || ''),
+      });
+      if (!closed.ok) {
+        return NextResponse.json(
+          { error: closed.error, code: closed.code, detail: closed.detail },
+          { status: closed.status || 400 }
+        );
+      }
+      await logActivity({
+        profile_id: companyId,
+        actor_user_id: member.userId,
+        action: 'po.close_short',
+        entity_type: 'purchase_order',
+        entity_id: String(id),
+        summary: `Closed PO short: ${String(body.reason || body.close_short_reason || '').slice(0, 200)}`,
+        metadata: closed,
+      });
+      const { data: refreshed } = await supabase
+        .from('purchase_orders')
+        .select('*')
+        .eq('id', id)
+        .maybeSingle();
+      return NextResponse.json({
+        success: true,
+        closeShort: closed,
+        purchaseOrder: hidePoPayee((refreshed || po || {}) as Record<string, unknown>),
       });
     }
 
@@ -1292,55 +1352,15 @@ export async function PATCH(request: NextRequest) {
       }
     }
 
-    // Golden loop: auto receive into stock when completing (unless skipped)
-    let inventoryReceive: Awaited<
+    // Stock enters only through an explicit goods receipt (action
+    // 'receive_inventory' or the signed portal route), with the actual qty
+    // and lots. Status changes (completed / delivered) no longer auto-receive
+    // the ordered qty. Kept in the response shape for older clients.
+    const inventoryReceive: Awaited<
       ReturnType<
         typeof import('@/lib/procurement/receive-from-po').receivePurchaseOrderToInventory
       >
     > | null = null;
-    const completingNow =
-      nextStatus === 'completed' ||
-      nextStatus === 'delivered' ||
-      (Boolean(updates.actual_delivery_date) &&
-        Number(
-          updates.delivered_quantity ?? po.delivered_quantity ?? -1
-        ) >= 0);
-    const skipReceive =
-      body.skip_receive_inventory === true ||
-      body.skipReceiveInventory === true;
-    if (completingNow && !skipReceive) {
-      try {
-        const { receivePurchaseOrderToInventory } = await import(
-          '@/lib/procurement/receive-from-po'
-        );
-        inventoryReceive = await receivePurchaseOrderToInventory({
-          companyId,
-          poId: id,
-          warehouseId:
-            body.warehouseId != null ? Number(body.warehouseId) : null,
-          deliveredQuantity:
-            updates.delivered_quantity != null
-              ? Number(updates.delivered_quantity)
-              : po.delivered_quantity != null
-                ? Number(po.delivered_quantity)
-                : null,
-          createMissingProducts: body.createMissingProducts !== false,
-        });
-        if (inventoryReceive.ok && !inventoryReceive.alreadyReceived) {
-          await logActivity({
-            profile_id: companyId,
-            actor_user_id: member.userId,
-            action: 'po.receive_inventory.auto',
-            entity_type: 'purchase_order',
-            entity_id: String(id),
-            summary: `Auto-received ${inventoryReceive.receivedLines} lines into stock (qty ${inventoryReceive.qtyTotal})`,
-            metadata: inventoryReceive,
-          });
-        }
-      } catch (e) {
-        console.warn('PO auto-receive soft-fail', e);
-      }
-    }
 
     // Auto-allocate to cost objects + GL when PO completes / paid
     let costAllocation: Awaited<

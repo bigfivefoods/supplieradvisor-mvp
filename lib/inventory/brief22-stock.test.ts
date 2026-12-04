@@ -42,15 +42,25 @@ const stockLine = src('lib/portals/trade-portal.ts');
 assert.match(stockLine, /primary_image_url/);
 assert.match(stockLine, /lot_number/);
 
+// One shared atomic poster: stock_levels + stock_movements + inventory_lots +
+// products.qty_on_hand are written inside public.bfg_post_stock (one transaction).
 const poster = src('lib/inventory/post-stock.ts');
-assert.match(poster, /stock_movements/);
-assert.match(poster, /stock_levels/);
-assert.match(poster, /inventory_lots/);
-assert.match(poster, /syncProductOnHand/);
+assert.match(poster, /rpc\('bfg_post_stock'/);
+assert.match(poster, /BFG_NEGATIVE_STOCK/);
+assert.doesNotMatch(poster, /syncProductOnHand/);
+assert.doesNotMatch(poster, /from\('stock_levels'\)/);
+const migration = src('supabase/migrations/20261204_bfg_shared_stock_poster.sql');
+assert.match(migration, /UPDATE public\.stock_levels/);
+assert.match(migration, /INSERT INTO public\.stock_movements/);
+assert.match(migration, /inventory_lots/);
+assert.match(migration, /UPDATE public\.products/);
 
+// PO receive → goods receipt (bfg_receive_po posts 'receive' through bfg_post_stock)
 const receive = src('lib/procurement/receive-from-po.ts');
-assert.match(receive, /postStock/);
-assert.match(receive, /movementType: 'receive'/);
+assert.match(receive, /receivePoGoods/);
+const receipts = src('lib/procurement/po-receipts.ts');
+assert.match(receipts, /rpc\('bfg_receive_po'/);
+assert.match(migration, /p_movement_type\s*=>\s*'receive'/);
 
 const produce = src('app/api/manufacturing/production-orders/route.ts');
 assert.match(produce, /postProductionStock/);
