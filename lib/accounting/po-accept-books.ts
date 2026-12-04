@@ -1,8 +1,14 @@
 /**
  * IAS 2 sold-then-buy: when a purchase order is accepted, stock cost is known.
  *
+ * Applies ONLY to POs that existed when 20261204_bfg_shared_stock_poster was
+ * applied (bfg_po_journal_timing = 'accept'). POs created afterwards, by
+ * SupplierAdvisor® or the leadership portal, book Dr 1140 · Cr AP per goods
+ * receipt instead (lib/procurement/po-receipts.ts) and this function skips them.
+ *
  * 1) Dr 1140 Inventory · Cr supplier AP (2180-* / 2110) at PO goods cost
- * 2) Receive lines into stock_movements with that unit cost
+ * 2) Stock is no longer auto-received on accept: goods are received through
+ *    a goods receipt (bfg_receive_po), which records the actual qty and lots
  * 3) If the PO covers an already-issued sale, Dr 5100 · Cr 1140 so COGS
  *    equals the PO amount (not a catalogue list price)
  *
@@ -36,7 +42,17 @@ const ACCEPTED_STATUSES = new Set([
   'paid',
   'completed',
   'delivered',
+  // goods receipt statuses (a legacy PO received before it was accepted
+  // still books its one accept-time journal)
+  'partially_received',
+  'received',
+  'over_received',
 ]);
+
+/** Accept-time 1140 applies only to POs on the legacy ('accept') timing. */
+export function acceptTimeBooksApply(timing: 'accept' | 'receipt'): boolean {
+  return timing !== 'receipt';
+}
 
 const ISSUED_AR = new Set([
   'sent',
@@ -502,6 +518,14 @@ export async function applyPoAcceptBooks(opts: {
   if (!opts.force && !poStatusPostsAcceptBooks(String(po.status || ''))) {
     return { ok: true, skipped: true, error: 'not_accepted' };
   }
+  {
+    const { poJournalTiming } = await import('@/lib/procurement/po-receipts');
+    const timing = await poJournalTiming(opts.poId);
+    if (!acceptTimeBooksApply(timing)) {
+      // New PO: 1140 posts per goods receipt, never on accept (Craig, 4 Dec 2026).
+      return { ok: true, skipped: true, error: 'books_on_receipt' };
+    }
+  }
 
   const amount = poInventoryAmount(po);
   if (amount < 0.005) {
@@ -580,20 +604,8 @@ export async function applyPoAcceptBooks(opts: {
     meta.ap_allocated_journal_id = posted.journalId;
   }
 
-  let received = Boolean(meta.inventory_received_at);
-  try {
-    const { receivePurchaseOrderToInventory } = await import(
-      '@/lib/procurement/receive-from-po'
-    );
-    const rec = await receivePurchaseOrderToInventory({
-      companyId: opts.companyId,
-      poId: opts.poId,
-      createMissingProducts: true,
-    });
-    received = Boolean(rec.ok || rec.alreadyReceived || received);
-  } catch (e) {
-    console.warn('PO accept receive soft-fail', e);
-  }
+  // Accept no longer receives stock: goods are received through a goods receipt.
+  const received = Boolean(meta.inventory_received_at) || Number(meta.receipt_count || 0) > 0;
 
   const related = await loadRelatedSaleInvoices({
     profileId: opts.companyId,

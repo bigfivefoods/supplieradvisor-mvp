@@ -9,7 +9,10 @@
 -- switches its writes to these functions.
 --
 -- What it does
---   1. stock_movements: + idempotency_key, + reserved_delta (nullable, additive).
+--   0. Preflight: aborts (nothing applied) if stock_levels has duplicates at
+--      the new key, negative on-hand/reserved, or reserved > on-hand.
+--   1. stock_movements: + idempotency_key, + reserved_delta, + reservation_key
+--      (nullable, additive).
 --   2. stock_levels: unique key (profile, product, coalesce(warehouse,0),
 --      coalesce(lot,'')) and CHECKs on_hand >= 0, reserved >= 0,
 --      reserved <= on_hand (NOT VALID, then VALIDATE). Existing rows are not
@@ -25,8 +28,10 @@
 --      source = 'po_receipt' so a receipt's 1140 journal can never post twice.
 --
 -- No journals are posted by SQL. No existing row, journal or PO is changed.
--- Every function is SECURITY DEFINER with a pinned search_path and is
--- executable by service_role only.
+-- Every function is SECURITY DEFINER with a pinned search_path
+-- (pg_catalog, public, pg_temp) and is executable by service_role only.
+-- products.qty_on_hand needs no one-off resync: on 4 Dec 2026 it matched the
+-- sum of stock_levels for every profile 102 product (read-only check).
 --
 -- Errors are raised with errcode P0001 and MESSAGE = one of:
 --   BFG_INVALID_ARGUMENT, BFG_INVALID_MOVEMENT_TYPE, BFG_NOT_FOUND,
@@ -38,6 +43,25 @@
 BEGIN;
 
 -- ─────────────────────────────────────────────────────────────────────────────
+-- 0. preflight
+-- ─────────────────────────────────────────────────────────────────────────────
+DO $$
+DECLARE
+  v_dups bigint;
+  v_bad bigint;
+BEGIN
+  SELECT count(*) INTO v_dups FROM (
+    SELECT 1 FROM public.stock_levels
+     GROUP BY profile_id, product_id, COALESCE(warehouse_id, 0), COALESCE(lot_number, '')
+    HAVING count(*) > 1) d;
+  SELECT count(*) INTO v_bad FROM public.stock_levels
+   WHERE qty_on_hand < 0 OR COALESCE(qty_reserved, 0) < 0 OR COALESCE(qty_reserved, 0) > qty_on_hand;
+  IF v_dups > 0 OR v_bad > 0 THEN
+    RAISE EXCEPTION 'bfg_shared_stock_poster preflight failed: % duplicate level groups, % negative/over-reserved rows. Nothing applied.', v_dups, v_bad;
+  END IF;
+END $$;
+
+-- ─────────────────────────────────────────────────────────────────────────────
 -- 1. stock_movements: idempotency + reservation delta
 -- ─────────────────────────────────────────────────────────────────────────────
 ALTER TABLE public.stock_movements ADD COLUMN IF NOT EXISTS idempotency_key text;
@@ -46,6 +70,13 @@ COMMENT ON COLUMN public.stock_movements.idempotency_key IS
   'Caller key; a repeat bfg_post_stock call with the same (profile_id, key) returns the first movement.';
 COMMENT ON COLUMN public.stock_movements.reserved_delta IS
   'Change to stock_levels.qty_reserved made by this movement (reserve/release, or an issue/sale that consumed a reservation).';
+
+ALTER TABLE public.stock_movements ADD COLUMN IF NOT EXISTS reservation_key text;
+COMMENT ON COLUMN public.stock_movements.reservation_key IS
+  'Names the reservation (e.g. one website order line). release / sale with this key can only consume what reserve movements with the same key hold.';
+CREATE INDEX IF NOT EXISTS idx_stock_movements_reservation_key
+  ON public.stock_movements (profile_id, product_id, reservation_key)
+  WHERE reservation_key IS NOT NULL;
 
 CREATE UNIQUE INDEX IF NOT EXISTS stock_movements_profile_idempotency_uq
   ON public.stock_movements (profile_id, idempotency_key)
@@ -91,7 +122,7 @@ ALTER TABLE public.stock_levels VALIDATE CONSTRAINT stock_levels_reserved_within
 CREATE OR REPLACE FUNCTION public.bfg__raise(p_code text, p_detail jsonb DEFAULT '{}'::jsonb)
 RETURNS void
 LANGUAGE plpgsql
-SET search_path = pg_catalog, public
+SET search_path = pg_catalog, public, pg_temp
 AS $$
 BEGIN
   RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = p_code, DETAIL = COALESCE(p_detail, '{}'::jsonb)::text;
@@ -102,7 +133,7 @@ CREATE OR REPLACE FUNCTION public.bfg__try_numeric(p text)
 RETURNS numeric
 LANGUAGE plpgsql
 IMMUTABLE
-SET search_path = pg_catalog, public
+SET search_path = pg_catalog, public, pg_temp
 AS $$
 BEGIN
   IF p IS NULL OR btrim(p) = '' THEN RETURN NULL; END IF;
@@ -128,6 +159,13 @@ $$;
 --   in the same post, so issuing/selling an approved order leaves no phantom hold.
 -- p_movement_meta (optional jsonb keys): from_warehouse_id, to_warehouse_id,
 --   container_id, serial_number, gtin14, scan_raw, manufactured_date, batch_number.
+-- p_reservation_key: names a reservation (e.g. 'bfg-order-item:<uuid>').
+--   reserve  → the hold is recorded under the key;
+--   release  → frees only what that key still holds (0 if it never reserved:
+--              a no-op, so it cannot free another order's hold);
+--   outbound → consumes up to |qty| of that key's hold (implies p_release_reserved).
+-- Limits: |p_qty| <= 1 000 000 000, p_reason <= 500 chars, lot <= 120 chars.
+-- The warehouse must belong to the profile, be active, and allow stock.
 CREATE OR REPLACE FUNCTION public.bfg_post_stock(
   p_profile_id bigint,
   p_product_id bigint,
@@ -145,12 +183,13 @@ CREATE OR REPLACE FUNCTION public.bfg_post_stock(
   p_expiry_date date DEFAULT NULL,
   p_idempotency_key text DEFAULT NULL,
   p_release_reserved boolean DEFAULT false,
-  p_movement_meta jsonb DEFAULT NULL
+  p_movement_meta jsonb DEFAULT NULL,
+  p_reservation_key text DEFAULT NULL
 )
 RETURNS jsonb
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = pg_catalog, public
+SET search_path = pg_catalog, public, pg_temp
 AS $$
 DECLARE
   v_type text := lower(btrim(COALESCE(p_movement_type, '')));
@@ -174,6 +213,9 @@ DECLARE
   v_movement_id bigint;
   v_product_total numeric;
   v_lot_id bigint;
+  v_res_key text := NULLIF(btrim(COALESCE(p_reservation_key, '')), '');
+  v_release boolean := COALESCE(p_release_reserved, false);
+  v_held numeric;
 BEGIN
   -- arguments
   IF p_profile_id IS NULL OR p_product_id IS NULL OR p_warehouse_id IS NULL OR p_qty IS NULL THEN
@@ -206,8 +248,23 @@ BEGIN
   IF v_mode = 'delta' AND p_qty = 0 THEN
     PERFORM public.bfg__raise('BFG_INVALID_ARGUMENT', jsonb_build_object('reason', 'qty must not be zero'));
   END IF;
-  IF p_release_reserved AND NOT (v_type = ANY (v_outbound)) THEN
+  IF v_release AND NOT (v_type = ANY (v_outbound)) THEN
     PERFORM public.bfg__raise('BFG_INVALID_ARGUMENT', jsonb_build_object('reason', 'p_release_reserved is only for outbound types'));
+  END IF;
+  IF v_res_key IS NOT NULL AND NOT (v_type = ANY (v_outbound || ARRAY['reserve','release'])) THEN
+    PERFORM public.bfg__raise('BFG_INVALID_ARGUMENT', jsonb_build_object('reason', 'p_reservation_key is only for reserve, release and outbound types'));
+  END IF;
+  IF v_res_key IS NOT NULL AND v_type = ANY (v_outbound) THEN
+    v_release := true;
+  END IF;
+  IF abs(p_qty) > 1000000000 THEN
+    PERFORM public.bfg__raise('BFG_INVALID_ARGUMENT', jsonb_build_object('reason', 'qty out of range (max 1 000 000 000)'));
+  END IF;
+  IF length(COALESCE(p_reason, '')) > 500 THEN
+    PERFORM public.bfg__raise('BFG_INVALID_ARGUMENT', jsonb_build_object('reason', 'p_reason longer than 500 characters'));
+  END IF;
+  IF length(COALESCE(v_lot, '')) > 120 THEN
+    PERFORM public.bfg__raise('BFG_INVALID_ARGUMENT', jsonb_build_object('reason', 'lot number longer than 120 characters'));
   END IF;
 
   -- tenant checks: product and warehouse must belong to the profile.
@@ -217,9 +274,14 @@ BEGIN
   IF NOT FOUND THEN
     PERFORM public.bfg__raise('BFG_NOT_FOUND', jsonb_build_object('product_id', p_product_id));
   END IF;
-  PERFORM 1 FROM public.warehouses WHERE id = p_warehouse_id AND profile_id = p_profile_id;
+  PERFORM 1 FROM public.warehouses
+    WHERE id = p_warehouse_id AND profile_id = p_profile_id
+      AND COALESCE(is_active, true)
+      AND lower(COALESCE(status, 'active')) NOT IN ('inactive', 'archived', 'closed', 'disabled')
+      AND COALESCE(allow_stock, true);
   IF NOT FOUND THEN
-    PERFORM public.bfg__raise('BFG_NOT_FOUND', jsonb_build_object('warehouse_id', p_warehouse_id));
+    PERFORM public.bfg__raise('BFG_NOT_FOUND', jsonb_build_object('warehouse_id', p_warehouse_id,
+      'reason', 'warehouse not found for this profile, inactive, or does not allow stock'));
   END IF;
 
   -- idempotent replay (checked after the product lock, so a concurrent
@@ -266,16 +328,32 @@ BEGIN
       AND COALESCE(lot_number, '') = COALESCE(v_lot, '')
     FOR UPDATE;
 
+  -- what this reservation key still holds on this level (row is locked)
+  IF v_res_key IS NOT NULL THEN
+    SELECT GREATEST(COALESCE(sum(reserved_delta), 0), 0) INTO v_held
+      FROM public.stock_movements
+     WHERE profile_id = p_profile_id AND product_id = p_product_id
+       AND reservation_key = v_res_key
+       AND warehouse_id = p_warehouse_id
+       AND COALESCE(lot_number, '') = COALESCE(v_lot, '');
+  END IF;
+
   -- compute
   IF v_mode = 'absolute' THEN
     v_delta := p_qty - v_level.qty_on_hand;
   ELSIF v_mode = 'reserve' THEN
     v_res_delta := p_qty;
   ELSIF v_mode = 'release' THEN
-    v_res_delta := -p_qty;
+    IF v_res_key IS NOT NULL THEN
+      v_res_delta := -LEAST(p_qty, v_held);
+    ELSE
+      v_res_delta := -p_qty;
+    END IF;
   ELSIF v_type = ANY (v_outbound) THEN
     v_delta := -abs(p_qty);
-    IF p_release_reserved THEN
+    IF v_res_key IS NOT NULL THEN
+      v_res_delta := -LEAST(v_level.qty_reserved, abs(p_qty), v_held);
+    ELSIF v_release THEN
       v_res_delta := -LEAST(v_level.qty_reserved, abs(p_qty));
     END IF;
   ELSIF v_type = ANY (v_inbound) THEN
@@ -290,7 +368,8 @@ BEGIN
   IF v_next_on_hand < 0 THEN
     PERFORM public.bfg__raise('BFG_NEGATIVE_STOCK', jsonb_build_object(
       'product_id', p_product_id, 'warehouse_id', p_warehouse_id, 'lot_number', v_lot,
-      'qty_on_hand', v_level.qty_on_hand, 'requested', abs(v_delta)));
+      'qty_on_hand', v_level.qty_on_hand, 'requested', abs(v_delta),
+      'on_hand', v_level.qty_on_hand, 'change', v_delta));
   END IF;
   IF v_next_reserved < 0 THEN
     PERFORM public.bfg__raise('BFG_RESERVED_NEGATIVE', jsonb_build_object(
@@ -302,7 +381,10 @@ BEGIN
       'product_id', p_product_id, 'warehouse_id', p_warehouse_id, 'lot_number', v_lot,
       'qty_on_hand', v_level.qty_on_hand, 'qty_reserved', v_level.qty_reserved,
       'qty_available', v_level.qty_on_hand - v_level.qty_reserved,
-      'requested', GREATEST(abs(v_delta), abs(v_res_delta))));
+      'requested', GREATEST(abs(v_delta), abs(v_res_delta)),
+      'kind', CASE WHEN v_mode = 'reserve' THEN 'reserve' ELSE 'reserved_floor' END,
+      'available', v_level.qty_on_hand - v_level.qty_reserved, 'needed', GREATEST(abs(v_delta), abs(v_res_delta)),
+      'on_hand', v_level.qty_on_hand, 'reserved', v_level.qty_reserved, 'change', v_delta));
   END IF;
 
   UPDATE public.stock_levels
@@ -331,7 +413,7 @@ BEGIN
     profile_id, product_id, warehouse_id, from_warehouse_id, to_warehouse_id, container_id,
     movement_type, quantity, reserved_delta, unit_cost, reference, reference_type, reference_id,
     notes, lot_number, batch_number, serial_number, expiry_date, gtin14, scan_raw,
-    created_by, onchain_hash, idempotency_key, created_at
+    created_by, onchain_hash, idempotency_key, reservation_key, created_at
   ) VALUES (
     p_profile_id, p_product_id, p_warehouse_id,
     public.bfg__try_numeric(v_meta->>'from_warehouse_id')::bigint,
@@ -340,7 +422,7 @@ BEGIN
     v_type, v_delta, NULLIF(v_res_delta, 0), v_unit_cost, p_reference, p_reference_type, p_reference_id,
     p_reason, v_lot, NULLIF(v_meta->>'batch_number', ''), NULLIF(v_meta->>'serial_number', ''),
     p_expiry_date, NULLIF(v_meta->>'gtin14', ''), NULLIF(v_meta->>'scan_raw', ''),
-    v_actor, v_hash, v_key, v_now
+    v_actor, v_hash, v_key, v_res_key, v_now
   ) RETURNING id INTO v_movement_id;
 
   -- lot ledger (on-hand moves only)
@@ -413,7 +495,7 @@ CREATE OR REPLACE FUNCTION public.bfg_transfer_stock(
 RETURNS jsonb
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = pg_catalog, public
+SET search_path = pg_catalog, public, pg_temp
 AS $$
 DECLARE
   v_key text := NULLIF(btrim(COALESCE(p_idempotency_key, '')), '');
@@ -564,7 +646,7 @@ BEGIN
     LANGUAGE sql
     IMMUTABLE
     SECURITY DEFINER
-    SET search_path = pg_catalog, public
+    SET search_path = pg_catalog, public, pg_temp
     AS $body$ SELECT CASE WHEN p_po_id > %s THEN 'receipt' ELSE 'accept' END $body$
   $f$, v_cutoff);
   EXECUTE format(
@@ -600,14 +682,17 @@ CREATE OR REPLACE FUNCTION public.bfg_receive_po(
 RETURNS jsonb
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = pg_catalog, public
+SET search_path = pg_catalog, public, pg_temp
 AS $$
 DECLARE
   v_po public.purchase_orders;
   v_ref text := NULLIF(btrim(COALESCE(p_receipt_ref, '')), '');
   v_key text := NULLIF(btrim(COALESCE(p_idempotency_key, '')), '');
   v_actor text := NULLIF(btrim(COALESCE(p_actor, '')), '');
-  v_receivable constant text[] := ARRAY['sent','accepted','funded','invoiced','paid','partially_received','received','over_received'];
+  -- 'completed' / 'delivered': the PO desk's OTIFEF step can complete a PO before
+  -- the goods receipt is captured; the status is then left as is (receipt_status in metadata).
+  v_receivable constant text[] := ARRAY['sent','accepted','funded','invoiced','paid','completed','delivered',
+                                        'partially_received','received','over_received'];
   v_status_settable constant text[] := ARRAY['sent','accepted','partially_received','received','over_received'];
   v_existing public.po_receipts;
   v_receipt public.po_receipts;
@@ -877,7 +962,7 @@ CREATE OR REPLACE FUNCTION public.bfg_close_po_short(
 RETURNS jsonb
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = pg_catalog, public
+SET search_path = pg_catalog, public, pg_temp
 AS $$
 DECLARE
   v_po public.purchase_orders;
@@ -935,15 +1020,16 @@ $$;
 -- ─────────────────────────────────────────────────────────────────────────────
 -- privileges: service_role only
 -- ─────────────────────────────────────────────────────────────────────────────
-REVOKE ALL ON FUNCTION public.bfg__raise(text, jsonb) FROM PUBLIC, anon, authenticated;
-REVOKE ALL ON FUNCTION public.bfg__try_numeric(text) FROM PUBLIC, anon, authenticated;
-REVOKE ALL ON FUNCTION public.bfg_post_stock(bigint, bigint, bigint, numeric, text, text, text, text, text, text, numeric, text, text, date, text, boolean, jsonb) FROM PUBLIC, anon, authenticated;
+-- internal helpers: no API role (service_role included) may call them directly
+REVOKE ALL ON FUNCTION public.bfg__raise(text, jsonb) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION public.bfg__try_numeric(text) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION public.bfg_post_stock(bigint, bigint, bigint, numeric, text, text, text, text, text, text, numeric, text, text, date, text, boolean, jsonb, text) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.bfg_transfer_stock(bigint, bigint, bigint, bigint, numeric, text, text, text, text, numeric, text, text, date, text, boolean) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.bfg_receive_po(bigint, bigint, text, jsonb, text, bigint, timestamptz, text, text, text, boolean) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.bfg_close_po_short(bigint, bigint, text, text) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.bfg_po_journal_timing(bigint) FROM PUBLIC, anon, authenticated;
 
-GRANT EXECUTE ON FUNCTION public.bfg_post_stock(bigint, bigint, bigint, numeric, text, text, text, text, text, text, numeric, text, text, date, text, boolean, jsonb) TO service_role;
+GRANT EXECUTE ON FUNCTION public.bfg_post_stock(bigint, bigint, bigint, numeric, text, text, text, text, text, text, numeric, text, text, date, text, boolean, jsonb, text) TO service_role;
 GRANT EXECUTE ON FUNCTION public.bfg_transfer_stock(bigint, bigint, bigint, bigint, numeric, text, text, text, text, numeric, text, text, date, text, boolean) TO service_role;
 GRANT EXECUTE ON FUNCTION public.bfg_receive_po(bigint, bigint, text, jsonb, text, bigint, timestamptz, text, text, text, boolean) TO service_role;
 GRANT EXECUTE ON FUNCTION public.bfg_close_po_short(bigint, bigint, text, text) TO service_role;

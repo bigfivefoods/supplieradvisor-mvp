@@ -290,38 +290,10 @@ export async function POST(request: NextRequest, ctx: Ctx) {
       );
     }
 
-    // Golden loop: release → completed often means goods delivered — auto stock receive
-    let inventoryReceive = null as unknown;
+    // Escrow release no longer auto-receives stock: goods enter stock only
+    // through an explicit goods receipt with the actual qty (bfg_receive_po).
+    const inventoryReceive = null as unknown;
     if (kind === 'release' && String(data.status || '').toLowerCase() === 'completed') {
-      try {
-        const { receivePurchaseOrderToInventory } = await import(
-          '@/lib/procurement/receive-from-po'
-        );
-        inventoryReceive = await receivePurchaseOrderToInventory({
-          companyId,
-          poId,
-          createMissingProducts: true,
-          deliveredQuantity:
-            data.delivered_quantity != null
-              ? Number(data.delivered_quantity)
-              : null,
-        });
-        if (
-          inventoryReceive &&
-          typeof inventoryReceive === 'object' &&
-          (inventoryReceive as { ok?: boolean }).ok
-        ) {
-          const { data: refreshed } = await supabase
-            .from('purchase_orders')
-            .select('*')
-            .eq('id', poId)
-            .maybeSingle();
-          if (refreshed) data = refreshed;
-        }
-      } catch (e) {
-        console.warn('escrow release auto-receive soft-fail', e);
-      }
-
       // OTIFEF after escrow release — mutual rating prompts (Sprint B)
       try {
         const buyerId = Number(data.buyer_profile_id || companyId);

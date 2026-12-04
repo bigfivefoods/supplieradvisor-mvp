@@ -52,8 +52,10 @@ assert.doesNotMatch(act, /from\('profiles'\)[\s\S]{0,200}\bphone\b/);
 assert.doesNotMatch(act, /supplier_id:\s*12/);
 
 const recv = src('lib/procurement/receive-from-po.ts');
-assert.match(recv, /Finished goods need a lot number on the PO before receive/);
-assert.match(recv, /finishedGoodNeedsLot/);
+// Craig 4 Dec 2026: receive is no longer refused for finished goods without a
+// lot; a lot is required only for lot-tracked products (enforced in bfg_receive_po).
+assert.doesNotMatch(recv, /Finished goods need a lot number on the PO before receive/);
+assert.match(recv, /track_lot/);
 assert.match(recv, /batchLineIndex/);
 assert.match(recv, /lotNumber: String\(lot\.batch_number/);
 assert.match(recv, /copyPoLotsToInventory/);

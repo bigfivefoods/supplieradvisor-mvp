@@ -57,6 +57,7 @@ import UsdcEscrowActions from '@/components/onchain/UsdcEscrowActions';
 import EscrowStepper from '@/components/onchain/EscrowStepper';
 import EscrowDisputeButton from '@/components/onchain/EscrowDisputeButton';
 import SettleModeChip from '@/components/procurement/SettleModeChip';
+import PoReceiveDialog from '@/components/procurement/PoReceiveDialog';
 import { isUsdcEscrowEnabled } from '@/lib/contracts/usdcEscrow';
 import { useApiAuth } from '@/lib/client/use-api-auth';
 import {
@@ -1380,63 +1381,10 @@ function PoInner() {
     }
   };
 
-  const receiveToStock = async (po: PurchaseOrder) => {
-    setBusyId(po.id);
-    try {
-      const res = await withAuth('/api/suppliers/purchase-orders', {
-        method: 'PATCH',
-        jsonBody: {
-          id: po.id,
-          action: 'receive_inventory',
-          createMissingProducts: true,
-        },
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        if (
-          res.status === 409 ||
-          (data as { error?: string }).error === 'ALREADY_RECEIVED' ||
-          (data as { alreadyReceived?: boolean }).alreadyReceived
-        ) {
-          toast.message('Stock received');
-          await load();
-          return;
-        }
-        const warns = Array.isArray(data.warnings)
-          ? data.warnings.slice(0, 2).join(' · ')
-          : '';
-        throw new Error(
-          [
-            (data as { error?: string }).error || 'Receive failed',
-            warns,
-          ]
-            .filter(Boolean)
-            .join(' — ')
-        );
-      }
-      const r = data.receive as {
-        receivedLines?: number;
-        qtyTotal?: number;
-        skippedLines?: number;
-        createdProducts?: number;
-        warnings?: string[];
-      };
-      toast.success(
-        `Received ${r?.receivedLines || 0} lines (qty ${r?.qtyTotal || 0}) into stock`,
-        {
-          description: r?.createdProducts
-            ? `Created ${r.createdProducts} inventory SKU(s)`
-            : r?.skippedLines
-              ? `${r.skippedLines} line(s) skipped`
-              : 'Open Inventory → Stock to verify',
-        }
-      );
-      await load();
-    } catch (e: unknown) {
-      toast.error(e instanceof Error ? e.message : 'Receive failed');
-    } finally {
-      setBusyId(null);
-    }
+  // Goods receipt: actual qty per line, lots, warehouse, variance (PoReceiveDialog)
+  const [receivePo, setReceivePo] = useState<PurchaseOrder | null>(null);
+  const receiveToStock = (po: PurchaseOrder) => {
+    setReceivePo(po);
   };
 
   const openDelivery = (po: PurchaseOrder) => {
@@ -1500,6 +1448,8 @@ function PoInner() {
     });
     if (updated) {
       setDeliveryPo(null);
+      // Stock is no longer posted on complete: capture the goods receipt next.
+      if (!inventoryReceived(deliveryPo)) setReceivePo(updated.purchaseOrder || deliveryPo);
       const bits: string[] = [];
       if (deliveryOtifPreview) {
         if (deliveryOtifPreview.onTime != null) {
@@ -1510,18 +1460,7 @@ function PoInner() {
           bits.push(deliveryOtifPreview.errorFree ? 'Error-free' : 'Damaged');
         }
       }
-      const inv = updated.inventoryReceive;
-      if (inv?.ok && !inv.alreadyReceived) {
-        bits.push(
-          `Stock +${inv.qtyTotal ?? 0} (${inv.receivedLines ?? 0} lines${
-            inv.createdProducts ? `, ${inv.createdProducts} new SKUs` : ''
-          })`
-        );
-      } else if (inv?.alreadyReceived) {
-        bits.push('Stock already received');
-      } else if (inv && !inv.ok) {
-        bits.push('Stock receive skipped');
-      }
+      bits.push(inventoryReceived(deliveryPo) ? 'Stock received' : 'Goods receipt next');
       const otifLabel = bits.length ? bits.join(' · ') : 'OTIFEF recorded';
       const rateHref = rateeId
         ? `/dashboard/suppliers/ratings?ratee=${rateeId}&fromPo=${poId}`
@@ -1532,7 +1471,7 @@ function PoInner() {
       } else {
         toast.message(otifLabel, {
           description: rateeId
-            ? 'Next: rate this supplier · stock posted on complete'
+            ? 'Next: rate this supplier · capture goods received for stock'
             : 'View Performance for OTIFEF scorecards',
           action: rateeId
             ? {
@@ -1699,7 +1638,7 @@ function PoInner() {
     if (st === 'sent') {
       return {
         title: 'Next: Wait for supplier accept — or mark accepted',
-        body: 'When this PO is accepted, inventory and supplier AP post at the PO amount. If it covers an already-issued sale, that amount becomes cost of sales.',
+        body: 'New POs post inventory (1140) and supplier AP when goods are received, at the received qty × PO unit cost. Older POs keep their accept-time posting.',
         tone: 'amber',
       };
     }
@@ -1713,14 +1652,14 @@ function PoInner() {
       }
       return {
         title: 'Next: Receive into stock',
-        body: 'Books posted on accept. Receive posts warehouse qty only — no second 1140 journal.',
+        body: 'Capture what actually arrived (qty, lots, warehouse). Partial receipts are fine. Each receipt posts 1140 for new POs; older POs keep their single accept-time journal.',
         tone: 'sky',
       };
     }
     if (st === 'funded') {
       return {
         title: 'Next: Escrow funded — ship then confirm',
-        body: 'Supplier marks shipped on-chain; you confirm delivery to release. Also capture OTIFEF when goods arrive (auto-receives stock).',
+        body: 'Supplier marks shipped on-chain; you confirm delivery to release. Also capture OTIFEF and the goods receipt when goods arrive.',
         tone: 'sky',
       };
     }
@@ -1745,10 +1684,10 @@ function PoInner() {
         po.metadata && typeof po.metadata === 'object'
           ? (po.metadata as { inventory_received_at?: string })
           : null;
-      if (!meta?.inventory_received_at) {
+      if (!meta?.inventory_received_at && !inventoryReceived(po)) {
         return {
           title: 'Next: Receive into stock',
-          body: 'Delivery recorded — post lines to inventory if auto-receive did not run.',
+          body: 'Delivery recorded — capture the goods receipt (actual qty, lots) to post stock.',
           tone: 'amber',
         };
       }
@@ -1764,8 +1703,10 @@ function PoInner() {
   function inventoryReceived(po: PurchaseOrder): boolean {
     const meta =
       po.metadata && typeof po.metadata === 'object'
-        ? (po.metadata as { inventory_received_at?: string })
+        ? (po.metadata as { inventory_received_at?: string; receipt_status?: string })
         : null;
+    if (['received', 'over_received', 'closed_short'].includes(String(meta?.receipt_status || ''))) return true;
+    if (['received', 'over_received', 'closed_short'].includes(String(po.status || ''))) return true;
     return Boolean(meta?.inventory_received_at);
   }
 
@@ -3876,16 +3817,16 @@ function PoInner() {
                               <Package className="w-3 h-3" /> Receive + OTIFEF
                             </button>
                           )}
-                          {['completed', 'paid', 'invoiced', 'accepted', 'funded'].includes(
+                          {['completed', 'paid', 'invoiced', 'accepted', 'funded', 'sent', 'partially_received'].includes(
                             String(po.status)
                           ) &&
                             !inventoryReceived(po) && (
                               <button
                                 type="button"
                                 disabled={busy}
-                                onClick={() => void receiveToStock(po)}
+                                onClick={() => receiveToStock(po)}
                                 className="btn-primary !py-3 !px-4 text-sm min-h-[44px] w-full sm:w-auto inline-flex items-center justify-center gap-1"
-                                title="Post PO lines into warehouse stock"
+                                title="Capture goods received (actual qty, lots) into warehouse stock"
                               >
                                 <Package className="w-3 h-3" /> Receive into stock
                               </button>
@@ -4201,6 +4142,15 @@ function PoInner() {
             </div>
           </div>
         </div>
+      )}
+      {receivePo && (
+        <PoReceiveDialog
+          po={receivePo}
+          companyId={companyId}
+          withAuth={withAuth}
+          onClose={() => setReceivePo(null)}
+          onDone={() => load()}
+        />
       )}
     </div>
     </SuppliersPage>

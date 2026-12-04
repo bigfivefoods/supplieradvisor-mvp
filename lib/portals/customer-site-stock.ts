@@ -184,5 +184,6 @@ export async function applyCustomerStockUpdate(opts: {
     absoluteQty: opts.qtyOnHand,
     referenceType: 'portal_stock_update',
     notes: 'Customer portal stock count',
+    createdBy: 'portal:customer',
   });
 }

@@ -515,8 +515,10 @@ function emptySummary(asOf: string) {
 }
 
 /**
- * POST movement — receive | issue | transfer | adjustment | count
- * Body: { companyId, productId, warehouseId, quantity, movement_type, notes?, toWarehouseId? }
+ * POST movement — receive | issue | sale | transfer | adjustment | count | reserve | release
+ * Body: { companyId, productId, warehouseId, quantity, movement_type, notes?, toWarehouseId?,
+ *         absolute?, lot_number?, reference?, release_reserved?, idempotency_key?, reservation_key? }
+ * Every post goes through bfg_post_stock / bfg_transfer_stock (lib/inventory/post-stock.ts).
  */
 export async function POST(request: NextRequest) {
   return withRequestTiming('/api/inventory/stock', request, () => stockPost(request));
@@ -542,60 +544,93 @@ async function stockPost(request: NextRequest) {
     });
     if (!gate.ok) return gate.response;
 
-    const { postStock } = await import('@/lib/inventory/post-stock');
+    const { postStock, transferStock, STOCK_MOVEMENT_TYPES } = await import(
+      '@/lib/inventory/post-stock'
+    );
+    const actor = String(gate.userId || body.created_by || '').trim() || null;
+    const idempotencyKey =
+      String(body.idempotency_key || request.headers.get('idempotency-key') || '').trim() || null;
+
+    // Two-leg transfer: both legs commit together in bfg_transfer_stock.
+    if (type === 'transfer' && body.toWarehouseId) {
+      const moved = await transferStock({
+        profileId: companyId,
+        productId,
+        fromWarehouseId: Number.isFinite(warehouseId) ? warehouseId : 0,
+        toWarehouseId: Number(body.toWarehouseId),
+        quantity: Math.abs(qty),
+        unitCost: body.unit_cost != null ? Number(body.unit_cost) : null,
+        reference: body.reference || null,
+        referenceType: body.reference_type || 'stock_transfer',
+        referenceId: body.reference_id || null,
+        lotNumber: body.lot_number || null,
+        expiryDate: body.expiry_date || null,
+        notes: body.notes || null,
+        createdBy: actor,
+        idempotencyKey,
+      });
+      if (!moved.ok) {
+        return NextResponse.json(
+          { error: moved.error, code: moved.code, detail: moved.detail },
+          { status: moved.status }
+        );
+      }
+      return NextResponse.json({
+        success: true,
+        qty_on_hand: moved.from.qty_on_hand,
+        qty_available: moved.from.qty_available,
+        to_qty_on_hand: moved.to.qty_on_hand,
+        idempotent_replay: moved.idempotent_replay,
+      });
+    }
+
     const moveType =
-      type === 'transfer'
-        ? 'transfer_issue'
-        : type === 'sale'
-          ? 'issue'
-          : type;
+      type === 'transfer' ? 'transfer_issue' : type === 'sale' ? 'issue' : type;
+    if (!(STOCK_MOVEMENT_TYPES as readonly string[]).includes(String(moveType))) {
+      return NextResponse.json(
+        { error: `Unknown movement type "${moveType}"`, code: 'BFG_INVALID_MOVEMENT_TYPE' },
+        { status: 400 }
+      );
+    }
+    const mode =
+      moveType === 'reserve' || moveType === 'release' ? moveType : undefined;
     const fromHit = await postStock({
       profileId: companyId,
       productId,
       warehouseId: Number.isFinite(warehouseId) ? warehouseId : 0,
       movementType: moveType,
+      mode,
       quantity: qty,
       absoluteQty:
         (type === 'count' || type === 'adjustment') && body.absolute
           ? qty
           : undefined,
       unitCost: body.unit_cost != null ? Number(body.unit_cost) : null,
+      reference: body.reference || null,
       referenceType: body.reference_type || null,
       referenceId: body.reference_id || null,
       lotNumber: body.lot_number || null,
       expiryDate: body.expiry_date || null,
       fromWarehouseId: type === 'transfer' ? warehouseId : null,
-      toWarehouseId: type === 'transfer' ? Number(body.toWarehouseId) || null : null,
       notes: body.notes || null,
-      allowNegative: Boolean(body.allowNegative),
-      createdBy: body.created_by || null,
+      releaseReserved: Boolean(body.release_reserved),
+      reservationKey: body.reservation_key != null ? String(body.reservation_key) : null,
+      createdBy: actor,
+      idempotencyKey,
     });
     if (!fromHit.ok) {
-      return NextResponse.json({ error: fromHit.error }, { status: fromHit.status });
-    }
-    if (type === 'transfer' && body.toWarehouseId) {
-      const toHit = await postStock({
-        profileId: companyId,
-        productId,
-        warehouseId: Number(body.toWarehouseId),
-        movementType: 'transfer_receive',
-        quantity: Math.abs(qty),
-        unitCost: body.unit_cost != null ? Number(body.unit_cost) : null,
-        referenceType: body.reference_type || 'stock_transfer',
-        referenceId: body.reference_id || null,
-        lotNumber: body.lot_number || null,
-        fromWarehouseId: warehouseId,
-        toWarehouseId: Number(body.toWarehouseId),
-        notes: body.notes || null,
-      });
-      if (!toHit.ok) {
-        return NextResponse.json({ error: toHit.error }, { status: toHit.status });
-      }
+      return NextResponse.json(
+        { error: fromHit.error, code: fromHit.code, detail: fromHit.detail },
+        { status: fromHit.status }
+      );
     }
     return NextResponse.json({
       success: true,
       qty_on_hand: fromHit.qty_on_hand,
+      qty_reserved: fromHit.qty_reserved,
       qty_available: fromHit.qty_available,
+      movement_id: fromHit.movement_id,
+      idempotent_replay: fromHit.idempotent_replay,
     });
   } catch (e: unknown) {
     return NextResponse.json({ error: e instanceof Error ? e.message : 'Error' }, { status: 500 });

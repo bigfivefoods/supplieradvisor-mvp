@@ -98,7 +98,65 @@ export async function POST(request: NextRequest) {
 
     const supabase = getSupabaseServer();
     const now = new Date().toISOString();
-    const warehouseId = body.warehouseId != null ? Number(body.warehouseId) : null;
+    const { postStock, recordContainerMovement, defaultWarehouseId } = await import(
+      '@/lib/inventory/post-stock'
+    );
+    let warehouseId = body.warehouseId != null ? Number(body.warehouseId) : null;
+    if (!warehouseId || !Number.isFinite(warehouseId)) {
+      warehouseId = await defaultWarehouseId(companyId);
+    }
+    const idempotencyKey = String(body.idempotency_key || '').trim() || null;
+
+    /** Warehouse leg through the shared poster; container-only movement when no product. */
+    async function warehouseLeg(signedQty: number) {
+      if (!productId) {
+        const movement = await recordContainerMovement({
+          profileId: companyId,
+          productId: null,
+          containerId,
+          movementType: 'transfer',
+          quantity: Math.abs(signedQty),
+          notes: body.notes || (signedQty < 0 ? 'Warehouse → container sync' : 'Container → warehouse sync'),
+          lotNumber: body.lot_number || null,
+          onchainHash,
+          createdBy: gate.ok ? gate.userId : null,
+        });
+        return { ok: true as const, movement };
+      }
+      if (!warehouseId) {
+        return {
+          ok: false as const,
+          response: NextResponse.json(
+            { error: 'warehouseId required (company has no warehouse)', code: 'BFG_INVALID_ARGUMENT' },
+            { status: 400 }
+          ),
+        };
+      }
+      const posted = await postStock({
+        profileId: companyId,
+        productId,
+        warehouseId,
+        movementType: 'transfer',
+        quantity: signedQty,
+        containerId,
+        reference: `c:${containerId}`,
+        referenceType: 'container_sync',
+        lotNumber: body.lot_number || null,
+        notes: body.notes || (signedQty < 0 ? 'Warehouse → container sync' : 'Container → warehouse sync'),
+        createdBy: gate.ok ? gate.userId : null,
+        idempotencyKey: idempotencyKey ? `${idempotencyKey}:${direction}` : null,
+      });
+      if (!posted.ok) {
+        return {
+          ok: false as const,
+          response: NextResponse.json(
+            { error: posted.error, code: posted.code, detail: posted.detail },
+            { status: posted.status }
+          ),
+        };
+      }
+      return { ok: true as const, movement: { id: posted.movement_id, qty_on_hand: posted.qty_on_hand }, replay: posted.idempotent_replay };
+    }
 
     // Resolve product
     let productId = body.productId != null ? Number(body.productId) : null;
@@ -145,35 +203,12 @@ export async function POST(request: NextRequest) {
     });
 
     if (direction === 'warehouse_to_container') {
-      // Decrement warehouse
-      if (productId) {
-        let q = supabase
-          .from('stock_levels')
-          .select('*')
-          .eq('profile_id', companyId)
-          .eq('product_id', productId);
-        if (warehouseId) q = q.eq('warehouse_id', warehouseId);
-        const { data: level } = await q.maybeSingle();
-        if (level) {
-          const next = Number(level.qty_on_hand || 0) - qty;
-          if (next < -0.0001) {
-            return NextResponse.json(
-              { error: `Insufficient warehouse stock (have ${level.qty_on_hand})` },
-              { status: 409 }
-            );
-          }
-          await supabase
-            .from('stock_levels')
-            .update({ qty_on_hand: next, updated_at: now })
-            .eq('id', level.id);
-        } else if (!body.allowNegativeWarehouse) {
-          return NextResponse.json(
-            {
-              error: 'No warehouse stock line for this product — receive into warehouse first, or set allowNegativeWarehouse',
-            },
-            { status: 409 }
-          );
-        }
+      // Decrement warehouse (shared poster; refuses negative stock)
+      const leg = await warehouseLeg(-qty);
+      if (!leg.ok) return leg.response;
+      const movement = leg.movement;
+      if ('replay' in leg && leg.replay) {
+        return NextResponse.json({ success: true, direction, movement, idempotent_replay: true });
       }
 
       // Increment container
@@ -212,23 +247,6 @@ export async function POST(request: NextRequest) {
           .single();
         containerInventoryId = created?.id ?? null;
       }
-
-      const { data: movement } = await supabase
-        .from('stock_movements')
-        .insert({
-          profile_id: companyId,
-          product_id: productId,
-          warehouse_id: warehouseId,
-          container_id: containerId,
-          movement_type: 'transfer',
-          quantity: qty,
-          notes: body.notes || 'Warehouse → container sync',
-          lot_number: body.lot_number || null,
-          onchain_hash: onchainHash,
-          created_at: now,
-        })
-        .select('*')
-        .single();
 
       const { data: transfer } = await supabase
         .from('inventory_transfers')
@@ -278,6 +296,14 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    // Warehouse first: if the shared poster refuses, the container is untouched.
+    const leg = await warehouseLeg(qty);
+    if (!leg.ok) return leg.response;
+    const movement = leg.movement;
+    if ('replay' in leg && leg.replay) {
+      return NextResponse.json({ success: true, direction, movement, idempotent_replay: true });
+    }
+
     await supabase
       .from('container_inventory')
       .update({
@@ -285,50 +311,6 @@ export async function POST(request: NextRequest) {
         updated_at: now,
       })
       .eq('id', cInv.id);
-
-    if (productId) {
-      let q = supabase
-        .from('stock_levels')
-        .select('*')
-        .eq('profile_id', companyId)
-        .eq('product_id', productId);
-      if (warehouseId) q = q.eq('warehouse_id', warehouseId);
-      const { data: level } = await q.maybeSingle();
-      if (level) {
-        await supabase
-          .from('stock_levels')
-          .update({
-            qty_on_hand: Number(level.qty_on_hand || 0) + qty,
-            updated_at: now,
-          })
-          .eq('id', level.id);
-      } else {
-        await supabase.from('stock_levels').insert({
-          profile_id: companyId,
-          product_id: productId,
-          warehouse_id: warehouseId,
-          qty_on_hand: qty,
-          updated_at: now,
-        });
-      }
-    }
-
-    const { data: movement } = await supabase
-      .from('stock_movements')
-      .insert({
-        profile_id: companyId,
-        product_id: productId,
-        warehouse_id: warehouseId,
-        container_id: containerId,
-        movement_type: 'transfer',
-        quantity: qty,
-        notes: body.notes || 'Container → warehouse sync',
-        lot_number: body.lot_number || null,
-        onchain_hash: onchainHash,
-        created_at: now,
-      })
-      .select('*')
-      .single();
 
     const { data: transfer } = await supabase
       .from('inventory_transfers')

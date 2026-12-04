@@ -72,7 +72,8 @@ CREATE TABLE profiles (id bigint PRIMARY KEY);
 CREATE TABLE products (id bigint PRIMARY KEY, profile_id bigint, name text, product_type text,
   cost_price numeric, qty_on_hand numeric DEFAULT 0, track_lot boolean DEFAULT false, updated_at timestamptz DEFAULT now());
 CREATE TABLE warehouses (id bigserial PRIMARY KEY, profile_id bigint, name text NOT NULL,
-  is_default boolean DEFAULT false, metadata jsonb DEFAULT '{}'::jsonb, warehouse_type text DEFAULT 'warehouse');
+  is_default boolean DEFAULT false, metadata jsonb DEFAULT '{}'::jsonb, warehouse_type text DEFAULT 'warehouse',
+  is_active boolean DEFAULT true, status text DEFAULT 'active', allow_stock boolean DEFAULT true);
 CREATE TABLE containers (id bigserial PRIMARY KEY);
 CREATE TABLE stock_levels (id bigserial PRIMARY KEY,
   profile_id bigint REFERENCES profiles(id) ON DELETE CASCADE,
@@ -110,6 +111,9 @@ INSERT INTO warehouses (id, profile_id, name, is_default, metadata, warehouse_ty
   (2, 102, 'Customer site', false, '{}', 'customer_site'),
   (4, 102, 'Home', true, '{}', 'warehouse'),
   (8, 900, 'Other', true, '{}', 'warehouse');
+INSERT INTO warehouses (id, profile_id, name, status, allow_stock) VALUES
+  (5, 102, 'Closed site', 'inactive', true),
+  (6, 102, 'No-stock site', 'active', false);
 SELECT setval('warehouses_id_seq', 20);
 -- the production shape: a NULL-warehouse row and plain rows, all lots NULL
 INSERT INTO stock_levels (profile_id, product_id, warehouse_id, qty_on_hand) VALUES (102, 2, NULL, 0), (102, 3, 4, 0);
@@ -199,6 +203,50 @@ test('reservations: reserve, refuse over-available, sale consumes, release floor
   assert.equal(Number(r.qty_reserved), 0);
   assert.equal(Number(r.qty_available), 40);
   assert.equal(psql(`SELECT qty_available::int FROM stock_levels WHERE product_id = 2 AND warehouse_id = 4;`), '40');
+});
+
+test('reservation keys: release / sale free only what that key holds', () => {
+  const base = `p_profile_id => 102, p_product_id => 2, p_warehouse_id => 4, p_actor => 'test'`;
+  post(`${base}, p_qty => 10, p_movement_type => 'reserve', p_mode => 'reserve', p_reservation_key => 'order-A', p_idempotency_key => 'A:reserve'`);
+  let r = post(`${base}, p_qty => 5, p_movement_type => 'reserve', p_mode => 'reserve', p_reservation_key => 'order-B', p_idempotency_key => 'B:reserve'`);
+  assert.equal(Number(r.qty_reserved), 15);
+  // a key that never reserved anything is a no-op: it cannot free order A or B
+  r = post(`${base}, p_qty => 10, p_movement_type => 'release', p_mode => 'release', p_reservation_key => 'order-C'`);
+  assert.equal(Number(r.reserved_delta), 0);
+  assert.equal(Number(r.qty_reserved), 15);
+  // releasing more than A holds frees only A's 10
+  r = post(`${base}, p_qty => 20, p_movement_type => 'release', p_mode => 'release', p_reservation_key => 'order-A', p_idempotency_key => 'A:release'`);
+  assert.equal(Number(r.reserved_delta), -10);
+  assert.equal(Number(r.qty_reserved), 5);
+  // a sale with B's key consumes B's hold in the same transaction
+  r = post(`${base}, p_qty => 8, p_movement_type => 'sale', p_reservation_key => 'order-B', p_reference => 'INV-0002', p_reference_type => 'invoice', p_idempotency_key => 'B:sale'`);
+  assert.equal(Number(r.qty_on_hand), 32);
+  assert.equal(Number(r.reserved_delta), -5);
+  assert.equal(Number(r.qty_reserved), 0);
+  r = post(`${base}, p_qty => 8, p_movement_type => 'sale', p_reservation_key => 'order-B', p_reference => 'INV-0002', p_reference_type => 'invoice', p_idempotency_key => 'B:sale'`);
+  assert.equal(r.idempotent_replay, true);
+  assert.equal(Number(r.qty_on_hand), 32);
+  assert.match(psqlErr(`SELECT public.bfg_post_stock(${base}, p_qty => 1, p_movement_type => 'receive', p_reservation_key => 'x');`), /BFG_INVALID_ARGUMENT/);
+  // reset to the earlier state for the tests below
+  post(`${base}, p_qty => 40, p_movement_type => 'count', p_mode => 'absolute'`);
+});
+
+test('inactive / no-stock warehouses, helpers and limits', () => {
+  assert.match(psqlErr(`SELECT public.bfg_post_stock(102, 2, 5, 1, 'receive', 'test');`), /BFG_NOT_FOUND/);
+  assert.match(psqlErr(`SELECT public.bfg_post_stock(102, 2, 6, 1, 'receive', 'test');`), /BFG_NOT_FOUND/);
+  assert.match(psqlErr(`SELECT public.bfg_post_stock(102, 2, 4, 1000000001, 'receive', 'test');`), /qty out of range/);
+  assert.match(psqlErr(`SELECT public.bfg_post_stock(p_profile_id => 102, p_product_id => 2, p_warehouse_id => 4, p_qty => 1, p_movement_type => 'receive', p_actor => 'test', p_reason => repeat('x', 501));`), /500 characters/);
+  for (const fn of ['bfg__raise', 'bfg__try_numeric']) {
+    assert.equal(
+      psql(`SELECT has_function_privilege('service_role', p.oid, 'EXECUTE')::text FROM pg_proc p WHERE p.proname = '${fn}' AND p.pronamespace = 'public'::regnamespace;`),
+      'false',
+      fn
+    );
+  }
+  assert.equal(
+    psql(`SELECT count(*) FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND proname LIKE 'bfg%' AND prosecdef AND NOT ('search_path=pg_catalog, public, pg_temp' = ANY (proconfig));`),
+    '0'
+  );
 });
 
 test('lot receive keys its own level row and the lot ledger', () => {
@@ -319,6 +367,14 @@ test('exact receipt sets received; close short records the shortfall', () => {
   const again = j(`SELECT public.bfg_close_po_short(102, 7, 'test', 'again')::text;`);
   assert.equal(again.idempotent_replay, true);
   assert.match(psqlErr(`SELECT public.bfg_receive_po(102, 7, 'GRN-7B', '[{"line_index":0,"received_qty":1}]', 'test');`), /BFG_PO_NOT_RECEIVABLE/);
+});
+
+test('a PO completed by the OTIFEF step can still be received; status is kept', () => {
+  psql(`INSERT INTO purchase_orders (id, po_number, status, buyer_profile_id, items, metadata) VALUES
+    (8, 'PO-NEW-8', 'completed', 102, '[{"product_id":3,"item_name":"Fixture FG B","quantity":5,"unit_price":30}]', '{}');`);
+  const r = receive(`p_profile_id => 102, p_po_id => 8, p_receipt_ref => 'GRN-8A', p_actor => 'test', p_lines => '[{"line_index":0,"received_qty":2}]'`);
+  assert.equal(r.receipt_status, 'partially_received');
+  assert.equal(psql(`SELECT status || ',' || (metadata->>'receipt_status') FROM purchase_orders WHERE id = 8;`), 'completed,partially_received');
 });
 
 test('legacy PO receipt posts stock but no journal is owed', () => {
