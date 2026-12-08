@@ -9,6 +9,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
+import { assertFixtureMatchesSnapshot } from '../testing/assert-fixture-matches-snapshot';
 
 const url = process.env.CONSTRUCTION_PORTAL_DATABASE_URL;
 if (!url) {
@@ -71,6 +72,7 @@ psql(`
 
 psqlFile(migration);
 psqlFile(migration);
+assertFixtureMatchesSnapshot({ databaseUrl: url!, label: 'construction-portal-db' });
 
 const forced = psql(`
   SELECT (c.relrowsecurity AND c.relforcerowsecurity)::text

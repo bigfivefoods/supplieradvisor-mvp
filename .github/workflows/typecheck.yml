@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    # edited: adding a "schema-snapshot: n/a" line to the PR body must re-run the guard
+    types: [opened, synchronize, reopened, edited]
   merge_group:
   workflow_dispatch:
 
@@ -22,6 +24,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Two commits so a pull_request merge commit and its first parent (the base) are both present.
+          fetch-depth: 2
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -30,6 +35,13 @@ jobs:
         run: npm ci
       - name: Typecheck
         run: npm run typecheck
+      - name: Fixture schema snapshot tests (Brief 129)
+        run: npx --yes tsx lib/testing/assert-fixture-matches-snapshot.test.ts
+      - name: Migration changes need a refreshed schema snapshot (Brief 129)
+        if: github.event_name == 'pull_request'
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: npx --yes tsx scripts/check-schema-snapshot.ts
       - name: Route auth guard
         run: npm run check:route-auth
       - name: Production fixture route gate
