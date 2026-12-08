@@ -121,6 +121,10 @@ See **[SCHEMA.md](./SCHEMA.md)** for tables, customer invite lifecycle, suspend 
 node scripts/apply-schema.mjs
 ```
 
+### Production column snapshot (CI fixtures)
+
+`supabase/schema-snapshot/public-columns.json` holds the column shapes (type, nullability, generated and identity status) of every table in the production `public` schema. Columns only: no rows, no data. CI Postgres fixtures are checked against it by `lib/testing/assert-fixture-matches-snapshot.ts`, so a hand-typed `CREATE TABLE` cannot quietly disagree with production. **Refresh it after any production migration, from this repo or from the bigfivegroup.africa repo (which also migrates this database):** run the read-only `scripts/schema-snapshot.sql` against production, then `node scripts/schema-snapshot-write.mjs <query-output-file>`, and commit the JSON. CI never connects to production. A PR whose migration adds or alters columns or tables must include the refreshed snapshot, or carry a `schema-snapshot: n/a` line in its body (see `scripts/check-schema-snapshot.ts`).
+
 ## Notes
 
 - Prefer a single package manager (`npm`) — `package-lock.json` is authoritative.

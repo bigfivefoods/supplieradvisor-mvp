@@ -13,6 +13,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { assertFixtureMatchesSnapshot, loadSnapshot, productionColumnDdl } from '../testing/assert-fixture-matches-snapshot';
 
 const PRODUCTION_PROJECT_REF = 'onkklullmgrdqoertngp';
 const STAGING_PROJECT_REF = 'wpchtkfkaavcjyfgmktn';
@@ -230,6 +231,8 @@ function indexStatements(): { name: string; table: string; sql: string; cols: Co
   return found;
 }
 
+const snapshot = loadSnapshot();
+
 function createStubTables(indexes: ReturnType<typeof indexStatements>, skipTable: string | null) {
   const tables = new Map<string, Cols>();
   for (const index of indexes) {
@@ -240,7 +243,8 @@ function createStubTables(indexes: ReturnType<typeof indexStatements>, skipTable
   }
   const ddl = [...tables.entries()]
     .map(([table, cols]) => {
-      const body = [...cols.entries()].map(([name, type]) => `${name} ${type}`).join(', ');
+      // Brief 129: column types, NOT NULL and identity come from the production snapshot; the guessed type is only a fallback.
+      const body = [...cols.entries()].map(([name, type]) => productionColumnDdl(table, name, type, { snapshot })).join(', ');
       return `CREATE TABLE public.${table} (${body});`;
     })
     .join('\n');
@@ -276,7 +280,8 @@ assert.equal(
   'extensions',
 );
 
-psql('CREATE TABLE public.business_catalog (profile_id text, sku text);');
+psql(`CREATE TABLE public.business_catalog (${productionColumnDdl('business_catalog', 'profile_id', 'text', { snapshot })}, ${productionColumnDdl('business_catalog', 'sku', 'text', { snapshot })});`);
+assertFixtureMatchesSnapshot({ databaseUrl: url, label: 'brief122-rollout-db (index stubs)' });
 psqlFile(indexMigration, true);
 assert.equal(indexCount(names), '113');
 psqlFile(indexMigration, true);
@@ -338,6 +343,7 @@ assert.equal(psql("SELECT count(*)::text FROM pg_class WHERE relkind = 'i' AND r
 
 reset();
 installPairs();
+assertFixtureMatchesSnapshot({ databaseUrl: url, label: 'brief122-rollout-db (duplicate-index pairs)' });
 psqlFile(b7Migration, true);
 for (const pair of pairs) {
   assert.equal(psql(`SELECT to_regclass('public.${pair.drop}') IS NULL`), 't', pair.drop);
