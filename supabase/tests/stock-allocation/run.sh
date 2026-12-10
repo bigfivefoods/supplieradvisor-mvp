@@ -14,7 +14,9 @@ P -f supabase/tests/stock-allocation/bootstrap.sql >/dev/null
 P -f supabase/migrations/20261204_bfg_shared_stock_poster.sql >/dev/null
 P -f supabase/migrations/20261204_bfg_post_stock_generated_qty_available.sql >/dev/null
 P -f supabase/migrations/20261211_stock_allocation.sql >/dev/null
+P -f supabase/migrations/20261212_stock_dispatch_rebalance.sql >/dev/null
 P -f supabase/tests/stock-allocation/tests.sql
+P -f supabase/tests/stock-allocation/dispatch-rebalance.sql
 
 # Concurrency: two orders race for the last 10 units. Both are accepted; one is allocated, the other is short.
 P -c "SELECT bfg_post_stock(1, 20, 1, 10, 'receive', 't', 'delta', NULL, 'race', NULL, NULL, NULL, NULL, NULL, 'race:rcv')" >/dev/null
@@ -59,6 +61,7 @@ P -f supabase/tests/stock-allocation/bootstrap.sql >/dev/null
 P -f supabase/migrations/20261204_bfg_shared_stock_poster.sql >/dev/null
 P -f supabase/migrations/20261204_bfg_post_stock_generated_qty_available.sql >/dev/null
 P -f supabase/migrations/20261211_stock_allocation.sql >/dev/null
+P -f supabase/migrations/20261212_stock_dispatch_rebalance.sql >/dev/null
 P -f supabase/tests/stock-allocation/backfill-sim.sql >/dev/null
 P -f supabase/migrations/20261211_stock_allocation_backfill.sql >/dev/null 2>&1
 P -f supabase/migrations/20261211_stock_allocation_backfill.sql >/dev/null 2>&1
