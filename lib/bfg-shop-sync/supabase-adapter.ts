@@ -7,6 +7,7 @@ import { getSupabaseServer } from '@/lib/supabase/server-client';
 import { missingSchemaColumn } from '@/lib/customers/schema-column';
 import { docNumber } from '@/lib/customers/documents';
 import { postStock } from '@/lib/inventory/post-stock';
+import { allocateLine, dispatchLine, releaseLine } from '@/lib/inventory/allocation';
 import type {
   BooksPort,
   StockPort,
@@ -438,6 +439,42 @@ export function createStockPort(): StockPort {
         p.action === 'issue' ? { ...base, movementType: 'issue' } : { ...base, movementType: 'return' }
       );
       return res.ok ? { ok: true, replay: res.idempotent_replay } : { ok: false, code: res.code, message: res.error };
+    },
+    async allocate(p) {
+      const res = await allocateLine({
+        profileId: p.profileId,
+        sourceType: 'shop_order',
+        sourceRef: p.reference,
+        lineNo: p.lineNo,
+        productId: p.productId,
+        warehouseId: p.warehouseId,
+        quantity: p.quantity,
+        actor: p.actor,
+        orderNumber: p.orderNumber,
+        customerLabel: p.customer,
+      });
+      return res.ok
+        ? { ok: true, allocated: res.qtyAllocated, short: res.qtyShort, shortAdded: res.shortAdded }
+        : { ok: false, code: res.code, message: res.message };
+    },
+    async release(p) {
+      const res = await releaseLine({ profileId: p.profileId, sourceType: 'shop_order', sourceRef: p.reference, lineNo: p.lineNo, actor: p.actor, reason: p.reason });
+      return res.ok ? { ok: true, replay: !res.changed } : { ok: false, code: res.code, message: res.message };
+    },
+    async dispatch(p) {
+      const res = await dispatchLine({
+        profileId: p.profileId,
+        sourceType: 'shop_order',
+        sourceRef: p.reference,
+        lineNo: p.lineNo,
+        productId: p.productId,
+        warehouseId: p.warehouseId,
+        quantity: p.quantity,
+        actor: p.actor,
+        orderNumber: p.orderNumber,
+        legacyIssueKey: p.legacyIssueKey,
+      });
+      return res.ok ? { ok: true, replay: res.replay } : { ok: false, code: res.code, message: res.message };
     },
   };
 }

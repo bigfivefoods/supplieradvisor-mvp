@@ -8,6 +8,8 @@ import assert from 'node:assert/strict';
 import { createFakePorts, FakeDb, FakeStock } from './fakes';
 import { handleOrderCancelled, handleOrderRefund, handleOrderStatus, type HandlerCtx } from './handlers';
 import {
+  allocationPhase,
+  applyShopOrderStock,
   fulfilmentPhase,
   isCoveredByAdjustment,
   lineKeys,
@@ -39,9 +41,10 @@ const ITEMS = [
   { product_id: null, quantity: 1, name: 'Transport' },
 ];
 
-function setup(opts: { status?: string; version?: string | null; stockOnHand?: Record<number, number>; ref?: string } = {}) {
+function setup(opts: { status?: string; version?: string | null; stockOnHand?: Record<number, number>; ref?: string; allocation?: 'on' | 'off' | 'unavailable' } = {}) {
   const db = new FakeDb();
   const stock = new FakeStock();
+  stock.allocation = opts.allocation ?? 'off';
   for (const [p, q] of Object.entries(opts.stockOnHand ?? { 2: 100, 3: 100 })) stock.setOnHand(Number(p), q);
   const ref = opts.ref ?? REF;
   const order: Row = {
@@ -75,8 +78,8 @@ const stockMeta = (o: Row) => readStockMeta(o.metadata);
 
   await test('goods lines only: transport and lines without a product are skipped, index follows the order line', async () => {
     assert.deepEqual(stockLinesFromItems(ITEMS), [
-      { index: 0, productId: 2, quantity: 40 },
-      { index: 1, productId: 3, quantity: 10 },
+      { index: 0, productId: 2, quantity: 40, name: 'One-Pot Meal · Chicken · 1kg' },
+      { index: 1, productId: 3, quantity: 10, name: 'One-Pot Meal · Beef · 1kg' },
     ]);
     assert.deepEqual(stockLinesFromItems(null), []);
     assert.deepEqual(stockLinesFromItems([{ product_id: 5, quantity: 0 }, { product_id: 'x', quantity: 2 }]), []);
@@ -243,6 +246,117 @@ const stockMeta = (o: Row) => readStockMeta(o.metadata);
     t.order.items = [{ product_id: null, quantity: 1, name: 'Transport' }];
     await t.status('dispatched', AFTER);
     assert.equal(t.stock.moves.length, 0);
+  });
+
+
+  // ───────────── allocation (20261211_stock_allocation.sql semantics) ─────────────
+  await test('allocation phases: every not-yet-shipped status allocates; shipped and cancelled do not', async () => {
+    for (const f of ['received', 'processing', 'dispatching', 'on_hold', 'delayed', '']) assert.equal(allocationPhase(f), 'allocate');
+    for (const f of ['dispatched', 'delivered', 'cancelled', 'refunded']) assert.equal(allocationPhase(f), null);
+  });
+
+  await test('allocation: a confirmed order holds stock without changing on hand', async () => {
+    const t = setup({ status: 'confirmed', version: BEFORE, allocation: 'on' });
+    await t.status('processing', AFTER);
+    assert.deepEqual(t.stock.allocationOf(t.ref, 0), { productId: 2, qty: 40, allocated: 40, short: 0, status: 'open' });
+    assert.equal(t.stock.allocationOf(t.ref, 1)?.allocated, 10);
+    assert.deepEqual(t.stock.level(2), { onHand: 100 });
+    assert.equal(t.stock.reserved(2), 40);
+    assert.equal(stockMeta(t.order)?.state, 'allocated');
+    await t.status('dispatching', '2026-12-10T12:10:00.000Z');
+    assert.equal(t.stock.reserved(2), 40, 'replayed allocation holds the same stock');
+  });
+
+  await test('allocation: an order beyond stock is accepted, the rest is short, and Craig is alerted with SKU and qty', async () => {
+    const t = setup({ status: 'confirmed', version: BEFORE, allocation: 'on', stockOnHand: { 2: 30, 3: 100 } });
+    const out = await t.status('processing', AFTER);
+    assert.equal(out.result, 'updated', 'never blocked');
+    assert.deepEqual(t.stock.allocationOf(t.ref, 0), { productId: 2, qty: 40, allocated: 30, short: 10, status: 'open' });
+    const alert = t.db.alerts.find((a) => a.code === 'stock_short');
+    assert.ok(alert, 'stock_short alert raised');
+    assert.match(alert!.title, /Chicken · 1kg short by 10 \(SO-TEST-1\)/);
+    assert.ok(!/Beef/.test(alert!.title), 'only short lines are listed');
+  });
+
+  await test('allocation race: two orders for the last 40 Chicken are both accepted; one allocated, the other short', async () => {
+    const t = setup({ status: 'confirmed', version: BEFORE, allocation: 'on', stockOnHand: { 2: 40, 3: 100 } });
+    const REF2 = 'bfg-shop-test0002';
+    t.db.orders.push({ id: 7002, order_number: 'SO-TEST-2', status: 'confirmed', items: ITEMS, metadata: { shop_order_ref: REF2, shop_status_state_version: BEFORE } });
+    const run = (ref: string, v: string) =>
+      handleOrderStatus(t.mk('order.status', v), { reference: ref, fulfilment_status: 'processing', payment_status: 'paid', courier: '', tracking_reference: '', expected_delivery_date: null, delivered_at: null });
+    const [a, b] = await Promise.all([run(t.ref, AFTER), run(REF2, '2026-12-10T12:00:01.000Z')]);
+    assert.equal(a.result, 'updated');
+    assert.equal(b.result, 'updated');
+    const l1 = t.stock.allocationOf(t.ref, 0)!;
+    const l2 = t.stock.allocationOf(REF2, 0)!;
+    assert.equal(l1.allocated + l2.allocated, 40, 'never more allocated than on hand');
+    assert.deepEqual([l1.short + l2.short, Math.min(l1.allocated, l2.allocated), Math.max(l1.allocated, l2.allocated)], [40, 0, 40]);
+    assert.equal(t.db.alerts.filter((x) => x.code === 'stock_short').length, 1, 'the short order is alerted');
+  });
+
+  await test('allocation: dispatch consumes the allocation once; replays deduct nothing', async () => {
+    const t = setup({ status: 'confirmed', version: BEFORE, allocation: 'on' });
+    await t.status('processing', AFTER);
+    await t.status('dispatched', '2026-12-10T13:00:00.000Z');
+    assert.deepEqual(t.stock.level(2), { onHand: 60 });
+    assert.deepEqual(t.stock.level(3), { onHand: 90 });
+    assert.equal(t.stock.reserved(2), 0);
+    assert.equal(t.stock.allocationOf(t.ref, 0)?.status, 'dispatched');
+    assert.equal(stockMeta(t.order)?.state, 'issued');
+    await t.status('delivered', '2026-12-11T09:00:00.000Z');
+    assert.deepEqual(t.stock.level(2), { onHand: 60 });
+  });
+
+  await test('allocation: cancel before dispatch releases the allocation and moves no stock', async () => {
+    const t = setup({ status: 'confirmed', version: BEFORE, allocation: 'on' });
+    await t.status('processing', AFTER);
+    t.db.invoices.push({ id: 9101, status: 'sent', amount_paid: 0, customer_id: 1, metadata: { shop_order_ref: REF } });
+    await handleOrderCancelled(t.mk('order.cancelled', '2026-12-10T12:30:00.000Z'), { reference: REF, reason: 'cancelled_by_staff', cancelled_at: '2026-12-10T12:30:00.000Z', paid_at: null, note: '' });
+    assert.equal(t.stock.allocationOf(t.ref, 0)?.status, 'released');
+    assert.equal(t.stock.reserved(2), 0);
+    assert.deepEqual(t.stock.level(2), { onHand: 100 });
+    assert.equal(stockMeta(t.order)?.state, 'released');
+  });
+
+  await test('allocation: a short line cannot ship stock that is not there (on hand never below zero)', async () => {
+    const t = setup({ status: 'confirmed', version: BEFORE, allocation: 'on', stockOnHand: { 2: 30, 3: 100 } });
+    await t.status('processing', AFTER);
+    const out = await t.status('dispatched', '2026-12-10T13:00:00.000Z');
+    assert.equal(out.result, 'updated', 'the order status still syncs');
+    assert.deepEqual(t.stock.level(2), { onHand: 30 }, 'Chicken refused, not negative');
+    assert.ok(t.db.alerts.some((a) => a.code === 'stock_not_posted'));
+    assert.notEqual(stockMeta(t.order)?.state, 'issued', 'retried on the next event');
+  });
+
+  await test('allocation: lines already deducted by PR #357 are not deducted again', async () => {
+    const t = setup({ status: 'confirmed', version: BEFORE, allocation: 'on' });
+    t.stock.keys.add('shop:' + REF + ':l0:issue');
+    t.stock.setOnHand(2, 60); // #357 already took the 40
+    await t.status('dispatched', AFTER);
+    assert.deepEqual(t.stock.level(2), { onHand: 60 });
+    assert.deepEqual(t.stock.level(3), { onHand: 90 });
+    assert.equal(t.stock.allocationOf(t.ref, 0)?.status, 'dispatched');
+  });
+
+  await test('allocation not in the database yet: falls back to the PR #357 behaviour', async () => {
+    const t = setup({ status: 'confirmed', version: BEFORE, allocation: 'unavailable' });
+    await t.status('processing', AFTER);
+    assert.equal(t.stock.moves.length, 0);
+    assert.equal(stockMeta(t.order), null);
+    await t.status('dispatched', '2026-12-10T13:00:00.000Z');
+    assert.deepEqual(t.stock.level(2), { onHand: 60 });
+    assert.equal(stockMeta(t.order)?.state, 'issued');
+  });
+
+  await test('allocation: a placed order allocates straight away', async () => {
+    const t = setup({ status: 'invoiced', version: null, allocation: 'on' });
+    const out = await applyShopOrderStock(
+      { stock: t.stock.port(), profileId: 102, reference: t.ref, order: t.order, nowIso: AFTER, actor: 'test' },
+      { kind: 'placed' },
+      { orderStatus: '', storedStatusVersion: undefined }
+    );
+    assert.equal(out.meta?.state, 'allocated');
+    assert.equal(t.stock.reserved(2), 40);
   });
 
   console.log(`${passed} passed`);

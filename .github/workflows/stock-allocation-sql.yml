@@ -1,0 +1,54 @@
+name: Stock allocation SQL
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'supabase/migrations/2026120*_bfg_*stock*.sql'
+      - 'supabase/migrations/20261211_stock_allocation*.sql'
+      - 'supabase/rollbacks/20261211_stock_allocation_rollback.sql'
+      - 'supabase/tests/stock-allocation/**'
+      - 'lib/inventory/allocation*.ts'
+      - 'lib/bfg-shop-sync/**'
+      - '.github/workflows/stock-allocation-sql.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sql:
+    name: SQL tests on a throwaway Postgres
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Allocation, guards, counts, alerts, reconciliation, concurrency, backfill and rollback
+        env:
+          PGURL: postgres://postgres:postgres@localhost:5432/postgres
+        run: bash supabase/tests/stock-allocation/run.sh
+  unit:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: |
+          set -euo pipefail
+          npx --yes tsx lib/inventory/allocation.test.ts
+          npx --yes tsx lib/bfg-shop-sync/shop-order-stock.test.ts
+          npx --yes tsx lib/bfg-shop-sync/bfg-shop-sync.test.ts
+          npx --yes tsx lib/inventory/post-stock.test.ts

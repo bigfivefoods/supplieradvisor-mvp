@@ -122,7 +122,20 @@ export interface StockPort {
     notes: string;
     createdBy: string;
   }): Promise<StockPostResult>;
+  /**
+   * Stock allocation (20261211_stock_allocation.sql). Optional: when absent, or when the database answers
+   * code 'allocation_unavailable' (migration not applied yet), the PR #357 dispatch-only path is used.
+   */
+  allocate?(p: StockLineRef & { productId: number; warehouseId: number; quantity: number; orderNumber: string | null; customer: string | null }): Promise<StockAllocateResult>;
+  release?(p: StockLineRef & { reason: string }): Promise<StockPostResult>;
+  dispatch?(p: StockLineRef & { productId: number; warehouseId: number; quantity: number; orderNumber: string | null; legacyIssueKey: string }): Promise<StockPostResult>;
 }
+
+/** One web-order line: source 'shop_order', ref = shop order reference, line = index in sales_orders.items. */
+export type StockLineRef = { profileId: number; reference: string; lineNo: number; actor: string };
+export type StockAllocateResult =
+  | { ok: true; allocated: number; short: number; shortAdded: number }
+  | { ok: false; code: string; message: string };
 
 export type AlertInput = {
   code: string;

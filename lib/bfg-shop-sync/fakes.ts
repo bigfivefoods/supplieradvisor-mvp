@@ -63,7 +63,79 @@ export class FakeStock {
   level(productId: number) {
     return this.levels.get(productId) ?? { onHand: 0 };
   }
+  /** Allocation mode (20261211_stock_allocation.sql semantics): off = the database does not have it yet. */
+  allocation: 'on' | 'off' | 'unavailable' = 'off';
+  allocations = new Map<string, { productId: number; qty: number; allocated: number; short: number; status: 'open' | 'dispatched' | 'released' }>();
+  reserved(productId: number) {
+    let r = 0;
+    for (const a of this.allocations.values()) if (a.productId === productId && a.status === 'open') r += a.allocated;
+    return r;
+  }
+  allocationOf(ref: string, line: number) {
+    return this.allocations.get(ref + '#' + line);
+  }
   port(): StockPort {
+    const base = this.basePort();
+    if (this.allocation === 'off') return base;
+    const unavailable = { ok: false as const, code: 'allocation_unavailable', message: 'not enabled' };
+    return {
+      ...base,
+      allocate: async (p) => {
+        if (this.allocation === 'unavailable') return unavailable;
+        const k = p.reference + '#' + p.lineNo;
+        const a = this.allocations.get(k) ?? { productId: p.productId, qty: 0, allocated: 0, short: 0, status: 'open' as const };
+        if (a.status !== 'open') return { ok: true, allocated: a.allocated, short: a.short, shortAdded: 0 };
+        const before = a.short;
+        const cur = a.allocated + a.short;
+        if (p.quantity > cur) {
+          const free = Math.max(this.level(p.productId).onHand - this.reserved(p.productId), 0);
+          const take = Math.min(p.quantity - cur, free);
+          a.allocated += take;
+          a.short += p.quantity - cur - take;
+        } else if (p.quantity < cur) {
+          let drop = cur - p.quantity;
+          const fromShort = Math.min(drop, a.short);
+          a.short -= fromShort;
+          drop -= fromShort;
+          a.allocated -= drop;
+        }
+        a.qty = p.quantity;
+        this.allocations.set(k, a);
+        return { ok: true, allocated: a.allocated, short: a.short, shortAdded: Math.max(a.short - before, 0) };
+      },
+      release: async (p) => {
+        if (this.allocation === 'unavailable') return unavailable;
+        const a = this.allocations.get(p.reference + '#' + p.lineNo);
+        if (!a || a.status !== 'open') return { ok: true, replay: true };
+        a.allocated = 0;
+        a.short = 0;
+        a.status = 'released';
+        return { ok: true, replay: false };
+      },
+      dispatch: async (p) => {
+        if (this.allocation === 'unavailable') return unavailable;
+        const k = p.reference + '#' + p.lineNo;
+        const a = this.allocations.get(k) ?? { productId: p.productId, qty: p.quantity, allocated: 0, short: p.quantity, status: 'open' as const };
+        if (a.status === 'dispatched') return { ok: true, replay: true };
+        if (this.keys.has(p.legacyIssueKey)) {
+          a.allocated = 0; a.short = 0; a.status = 'dispatched';
+          this.allocations.set(k, a);
+          return { ok: true, replay: true };
+        }
+        const lv = this.level(p.productId);
+        const othersHeld = this.reserved(p.productId) - (a.status === 'open' ? a.allocated : 0);
+        if (lv.onHand - p.quantity < 0) return { ok: false, code: 'BFG_NEGATIVE_STOCK', message: 'Insufficient stock' };
+        if (lv.onHand - p.quantity < othersHeld) return { ok: false, code: 'BFG_INSUFFICIENT_AVAILABLE', message: 'Held for other orders' };
+        lv.onHand -= p.quantity;
+        this.levels.set(p.productId, lv);
+        a.allocated = 0; a.short = 0; a.status = 'dispatched';
+        this.allocations.set(k, a);
+        this.moves.push({ key: 'alloc:' + k + ':dispatch', productId: p.productId, action: 'issue', qty: p.quantity });
+        return { ok: true, replay: false };
+      },
+    };
+  }
+  private basePort(): StockPort {
     return {
       defaultWarehouseId: async () => this.warehouse,
       post: async (p) => {
