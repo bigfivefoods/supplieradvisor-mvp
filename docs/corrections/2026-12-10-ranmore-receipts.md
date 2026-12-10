@@ -1,6 +1,14 @@
-# Ranmore / Feed More receipts JE-01308 and JE-01309: option 1, prepared, NOT APPLIED (10 Dec 2026)
+# Ranmore / Feed More receipts JE-01308 and JE-01309: option 1, APPLIED on 10 Dec 2026
 
-**Not applied. Production rows are unchanged.** Dr Craig Muller chose option 1: AR 1180-0000325 ("AR — Feed More", customer 325). The ready-to-apply SQL is prepared in this draft PR, but posting it needs his explicit go-ahead.
+**Applied to production on 10 Dec 2026 at about 08:20 SAST,** after Dr Craig Muller approved it himself at 08:11 SAST ("Yes, apply the Ranmore correction now"). Option 1 was used: AR 1180-0000325 ("AR — Feed More", customer 325).
+
+**New journals, all dated 30 Nov 2026:**
+- **JE-01392:** recognises AR INV-2026-0007.
+- **JE-01393:** settles JE-01309 against INV-2026-0007. The bank line `ce8fb28f-…` is relinked to JE-01393.
+- **JE-01394:** recognises AR INV-2026-0008.
+- **JE-01395:** settles JE-01308 against INV-2026-0008. The bank line `2df6a439-…` is relinked to JE-01395.
+
+All the SQL's safety checks passed. JE-01308 and JE-01309 themselves are unchanged. The backup is `ranmore-backup-before.json` and the verification is `ranmore-after.json`, both in `/workspace/shop-double-count-2026-12-10/`.
 Read-only check: `2026-12-10-ranmore-receipts.dry-run.sql` (SELECT only).
 
 ## The invoices exist
@@ -18,7 +26,7 @@ Read-only check: `2026-12-10-ranmore-receipts.dry-run.sql` (SELECT only).
 - On 30 Nov the shop issued tax invoices INV-2026-0007 and INV-2026-0008 on the same orders. The sync never re-created the SupplierAdvisor® invoices (`shop_sa_links.paid_sent_at` is empty).
 - So each receipt was coded to Sales, VAT-inclusive.
 
-## Ready-to-apply SQL (not run)
+## Applied SQL
 `docs/corrections/2026-12-10-ranmore-receipts.apply.sql` contains one transaction (`begin;` … `commit;`) around one DO block. Correction tag: `ranmore-receipts-2026-12-10`.
 
 | # | Journal (dated 30 Nov 2026) | Dr | Cr |
@@ -51,7 +59,7 @@ Read-only check: `2026-12-10-ranmore-receipts.dry-run.sql` (SELECT only).
 - First run: created four journals with the lines above, and relinked both bank lines to the two settlement journals.
 - Second run: refused with "STOP correction ranmore-receipts-2026-12-10 already applied".
 
-## Dry run on production (read-only, SELECT-computed)
+## Dry run on production before applying (read-only, SELECT-computed)
 `docs/corrections/2026-12-10-ranmore-receipts.dry-run.sql` models the four journals as CTE rows, so nothing is written.
 
 | | Before | After (computed) |
@@ -70,5 +78,13 @@ Read-only check: `2026-12-10-ranmore-receipts.dry-run.sql` (SELECT only).
 - Both bank lines still point at their receipt journals.
 - Both shop invoices are `paid` and match to the cent.
 - No journal with the correction tag exists yet.
+
+**Verified after applying:**
+- FY revenue is 753,051.89.
+- December revenue is 110,839.00, unchanged.
+- 2120 Nov–Dec is 20,990.86.
+- AR 1180-0000325 is 0.00.
+- Debits equal credits at 17,291,057.49, and there are no unbalanced entries.
+- The bank lines are relinked to JE-01393 and JE-01395.
 
 **Side note:** the new journals are not linked to a SupplierAdvisor® Finance invoice record, because none exists for INV-2026-0007 or INV-2026-0008 (the twins were voided).

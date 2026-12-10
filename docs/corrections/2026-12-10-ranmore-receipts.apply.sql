@@ -1,4 +1,4 @@
--- READY TO APPLY, NOT APPLIED. Ranmore / Feed More receipts JE-01308 and JE-01309 (option 1, chosen by Dr Craig Muller).
+-- APPLIED on 10 Dec 2026 (~08:20 SAST) with Dr Craig Muller's approval: JE-01392 to JE-01395. Do not run again (it refuses: the correction tag exists). Ranmore / Feed More receipts JE-01308 and JE-01309 (option 1, chosen by Dr Craig Muller).
 -- Profile 102, Big Five Foods (Pty) Ltd. All four journals are dated 30 Nov 2026, source 'correction'.
 --
 --   A1  Recognise AR INV-2026-0007   Dr 1180-0000325 19,688.00 / Cr 4100 17,120.00 / Cr 2120 2,568.00
