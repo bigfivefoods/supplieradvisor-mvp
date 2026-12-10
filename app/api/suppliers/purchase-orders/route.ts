@@ -14,6 +14,15 @@ import {
   normalizePoCostFields,
 } from '@/lib/procurement/allocate-po-cost';
 import { docNumber } from '@/lib/customers/documents';
+import {
+  computePoVat,
+  defaultPoVatRate,
+  parsePoVatRate,
+  poMoneyColumns,
+  poVatMetadata,
+  poVatRateOf,
+} from '@/lib/procurement/po-vat';
+import { isVatRegisteredSupplier } from '@/lib/accounting/vat-capture';
 import { isLegacyPoNumber, isRealPoNumber } from '@/lib/procurement/po-email';
 import { hidePoPayee, isCompanyWalletReady } from '@/lib/business/company-wallet';
 import { loadStoredCompanyWallet } from '@/lib/business/company-wallet-server';
@@ -306,11 +315,12 @@ export async function POST(request: NextRequest) {
     const supabase = getSupabaseServer();
     let srmId: number | null = null;
     let supplierWallet: string | null = null;
+    let srmVatNumber: string | null = null;
 
     if (srmSupplierId && Number.isFinite(srmSupplierId)) {
       const { data: srm } = await supabase
         .from('srm_suppliers')
-        .select('id, linked_profile_id, trading_name, wallet_address, invite_status, status')
+        .select('id, linked_profile_id, trading_name, wallet_address, invite_status, status, vat_number')
         .eq('id', srmSupplierId)
         .eq('profile_id', companyId)
         .maybeSingle();
@@ -328,6 +338,7 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ error: gate.error }, { status: gate.status });
       }
       srmId = Number(srm.id);
+      srmVatNumber = (srm as { vat_number?: string | null }).vat_number ?? null;
       if (srm.linked_profile_id) supplierProfileId = Number(srm.linked_profile_id);
     }
 
@@ -404,6 +415,28 @@ export async function POST(request: NextRequest) {
       }
       normalized = { items: priced.items, total: priced.total };
     }
+
+    // VAT: line prices are ex VAT. VAT-registered South African suppliers default to 15%; each line can be
+    // zero-rated or exempt. total_amount is the amount payable, including VAT.
+    const rateParse = parsePoVatRate(body.vatRate ?? body.vat_rate);
+    if (!rateParse.ok) {
+      return NextResponse.json({ error: rateParse.error }, { status: 400 });
+    }
+    if (rateParse.rate && !isVatRegisteredSupplier(srmVatNumber)) {
+      return NextResponse.json(
+        {
+          error:
+            'This supplier has no VAT number in your book. Add it on the supplier profile to charge VAT, or raise the PO without VAT.',
+          code: 'SUPPLIER_VAT_NUMBER_REQUIRED',
+        },
+        { status: 400 }
+      );
+    }
+    // On-chain escrow amounts stay as the goods total (no VAT split on chain).
+    const vatRate =
+      body.useEscrow === true ? 0 : (rateParse.rate ?? defaultPoVatRate(srmVatNumber));
+    const vatTotals = computePoVat(normalized.items, vatRate);
+    normalized = { items: vatTotals.items, total: vatTotals.total };
 
     // Sum quantities for OTIFEF order_quantity baseline
     const orderQty = normalized.items.reduce((s, i) => s + Number(i.quantity || 0), 0);
@@ -564,7 +597,8 @@ export async function POST(request: NextRequest) {
       supplier_name: bookOnlyName || body.supplier_name || null,
       po_number: assignedPoNumber,
       total_amount: normalized.total,
-      subtotal: normalized.total,
+      subtotal: vatTotals.subtotal,
+      tax_amount: vatTotals.vat,
       currency: body.currency ? String(body.currency) : 'ZAR',
       description: body.description ? String(body.description) : null,
       items: normalized.items,
@@ -586,6 +620,7 @@ export async function POST(request: NextRequest) {
       metadata: {
         srm: true,
         srm_supplier_id: srmId,
+        ...poVatMetadata(vatRate),
         book_only: !supplierProfileId,
         connection_id: conn?.id ?? null,
         use_escrow: body.useEscrow === true,
@@ -1211,8 +1246,21 @@ export async function PATCH(request: NextRequest) {
       if (!priced.ok) {
         return NextResponse.json({ error: priced.error }, { status: 400 });
       }
-      updates.items = priced.items;
-      updates.total_amount = priced.total;
+      // Keep VAT on the PO: re-pricing changes the goods, never drops the VAT. The rate comes from the PO.
+      const patchRate = parsePoVatRate(body.vatRate ?? body.vat_rate);
+      if (!patchRate.ok) {
+        return NextResponse.json({ error: patchRate.error }, { status: 400 });
+      }
+      const rate = patchRate.rate ?? poVatRateOf(po);
+      const money = poMoneyColumns(computePoVat(priced.items, rate));
+      updates.items = money.items;
+      updates.subtotal = money.subtotal;
+      updates.tax_amount = money.tax_amount;
+      updates.total_amount = money.total_amount;
+      updates.metadata = {
+        ...(((updates.metadata as Record<string, unknown>) ?? (po.metadata && typeof po.metadata === 'object' ? po.metadata : {})) as Record<string, unknown>),
+        ...poVatMetadata(rate),
+      };
     }
 
     // Completing requires OTIFEF capture (delivery date + quantities)

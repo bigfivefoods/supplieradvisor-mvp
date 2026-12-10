@@ -101,7 +101,11 @@ export function purchaseOrderEmailHtml(opts: {
   contactName?: string | null;
   buyerName: string;
   number: string;
+  /** Order total including VAT. */
   totalLabel: string;
+  /** Optional: goods ex VAT and VAT, shown above the total when the order carries VAT. */
+  subtotalLabel?: string | null;
+  vatLabel?: string | null;
   promisedDate?: string | null;
   message?: string | null;
   senderCopied: boolean;
@@ -133,7 +137,11 @@ export function purchaseOrderEmailHtml(opts: {
         supply and invoice against this PO number.${promised}
       </p>
       <p style="line-height:1.55">
-        Order total: <strong>${escapeHtml(opts.totalLabel)}</strong>
+        ${
+          opts.subtotalLabel && opts.vatLabel
+            ? 'Subtotal ex VAT: ' + escapeHtml(opts.subtotalLabel) + '<br/>' + escapeHtml(opts.vatLabel) + '<br/>'
+            : ''
+        }Order total${opts.vatLabel ? ' incl. VAT' : ''}: <strong>${escapeHtml(opts.totalLabel)}</strong>
         for <strong>${escapeHtml(opts.supplierName)}</strong>.
       </p>
       ${ccNote}

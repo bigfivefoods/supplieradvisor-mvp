@@ -7,6 +7,7 @@ import { join } from 'path';
 import PDFDocument from 'pdfkit';
 import { formatMoney } from '@/lib/customers/documents';
 import type { PoLineItem } from '@/lib/procurement/types';
+import { VAT_TREATMENT_LABEL, computePoVat } from '@/lib/procurement/po-vat';
 import { formatPurchaseOrderNumber } from '@/lib/procurement/po-email';
 import { absoluteLogoUrl } from '@/lib/customers/commercial-doc-links';
 
@@ -47,7 +48,12 @@ export type PoPdfInput = {
   notes?: string | null;
   items: PoLineItem[];
   lots?: PoPdfLot[];
+  /** Order total INCLUDING VAT. */
   totalAmount: number;
+  /** VAT rate on the order (0 = no VAT). Line prices are ex VAT. */
+  vatRate?: number | null;
+  subtotalAmount?: number | null;
+  vatAmount?: number | null;
   buyer: PoPdfParty;
   supplier: PoPdfParty;
 };
@@ -339,19 +345,29 @@ export async function buildPurchaseOrderPdf(input: PoPdfInput): Promise<Buffer> 
       }
     };
 
+    // Columns: SKU | Item | Qty | Unit ex VAT | Ex VAT | VAT | Incl VAT
+    const COL = {
+      sku: { x: MX, w: 56 },
+      item: { x: MX + 56, w: 128 },
+      qty: { x: MX + 184, w: 46 },
+      unit: { x: MX + 230, w: 62 },
+      ex: { x: MX + 292, w: 66 },
+      vat: { x: MX + 358, w: 62 },
+      inc: { x: MX + 420, w: CONTENT_W - 420 },
+    };
+    const vatCalc = computePoVat(items, Number(input.vatRate) > 0 ? Number(input.vatRate) : 0);
     ensureSpace(40);
     doc
       .font('Helvetica-Bold')
       .fontSize(8)
       .fillColor(MUTED)
-      .text('SKU', MX, y, { width: 70 })
-      .text('Item', MX + 70, y, { width: 180 })
-      .text('Qty', MX + 250, y, { width: 60, align: 'right' })
-      .text('Unit', MX + 310, y, { width: 90, align: 'right' })
-      .text('Amount', MX + 410, y, {
-        width: CONTENT_W - 410,
-        align: 'right',
-      });
+      .text('SKU', COL.sku.x, y, { width: COL.sku.w })
+      .text('Item', COL.item.x, y, { width: COL.item.w })
+      .text('Qty', COL.qty.x, y, { width: COL.qty.w, align: 'right' })
+      .text('Unit ex VAT', COL.unit.x, y, { width: COL.unit.w, align: 'right' })
+      .text('Ex VAT', COL.ex.x, y, { width: COL.ex.w, align: 'right' })
+      .text('VAT', COL.vat.x, y, { width: COL.vat.w, align: 'right' })
+      .text('Incl VAT', COL.inc.x, y, { width: COL.inc.w, align: 'right' });
     y += 12;
     doc.moveTo(MX, y).lineTo(PAGE_W - MX, y).strokeColor(LINE).stroke();
     y += 8;
@@ -361,49 +377,62 @@ export async function buildPurchaseOrderPdf(input: PoPdfInput): Promise<Buffer> 
       y += 16;
     }
 
-    let running = 0;
-    for (const row of items) {
+    for (const row of vatCalc.items) {
       const qty = Number(row.quantity) || 0;
       const unit = Number(row.unit_price) || 0;
-      const line =
-        Number(row.line_total) || Math.round(qty * unit * 100) / 100;
-      running += line;
       const sku = String(row.sku || '').trim();
       const name = String(row.item_name || 'Item');
-      const uom = row.uom ? ` ${row.uom}` : '';
+      const uom = row.uom ? ' ' + row.uom : '';
       ensureSpace(28);
       doc.font('Helvetica').fontSize(8).fillColor(MUTED);
-      doc.text(sku || '—', MX, y, { width: 70 });
+      doc.text(sku || '—', COL.sku.x, y, { width: COL.sku.w });
       doc.font('Helvetica').fontSize(9).fillColor(INK);
-      doc.text(name, MX + 70, y, { width: 180 });
-      doc.text(`${qty}${uom}`, MX + 250, y, { width: 60, align: 'right' });
-      doc.text(formatMoney(unit, ccy), MX + 310, y, {
-        width: 90,
-        align: 'right',
-      });
-      doc.text(formatMoney(line, ccy), MX + 410, y, {
-        width: CONTENT_W - 410,
-        align: 'right',
-      });
-      const nameH = doc.heightOfString(name, { width: 180 });
-      y += Math.max(16, nameH + 6);
+      doc.text(name, COL.item.x, y, { width: COL.item.w });
+      doc.text(String(qty) + uom, COL.qty.x, y, { width: COL.qty.w, align: 'right' });
+      doc.text(formatMoney(unit, ccy), COL.unit.x, y, { width: COL.unit.w, align: 'right' });
+      doc.text(formatMoney(row.line_total, ccy), COL.ex.x, y, { width: COL.ex.w, align: 'right' });
+      doc.text(formatMoney(row.vat_amount, ccy), COL.vat.x, y, { width: COL.vat.w, align: 'right' });
+      doc.text(formatMoney(row.line_total_incl_vat, ccy), COL.inc.x, y, { width: COL.inc.w, align: 'right' });
+      const nameH = doc.heightOfString(name, { width: COL.item.w });
+      let rowH = Math.max(16, nameH + 6);
+      if (row.vat_treatment !== 'standard' || vatCalc.rate > 0) {
+        const tag =
+          row.vat_treatment === 'standard'
+            ? 'VAT ' + String(Math.round(vatCalc.rate * 100)) + '%'
+            : VAT_TREATMENT_LABEL[row.vat_treatment];
+        doc.font('Helvetica').fontSize(7).fillColor(MUTED);
+        doc.text(tag, COL.vat.x, y + 11, { width: COL.vat.w, align: 'right' });
+        rowH = Math.max(rowH, 22);
+      }
+      y += rowH;
     }
 
     y += 6;
     doc.moveTo(MX, y).lineTo(PAGE_W - MX, y).strokeColor(LINE).stroke();
     y += 12;
-    const total = Number(input.totalAmount) || running;
-    ensureSpace(36);
-    doc
-      .font('Helvetica-Bold')
-      .fontSize(11)
-      .fillColor(INK)
-      .text('Order total', MX + 250, y, { width: 150, align: 'right' })
-      .text(formatMoney(total, ccy), MX + 410, y, {
-        width: CONTENT_W - 410,
-        align: 'right',
-      });
-    y += 28;
+    // Totals. The passed total wins when there is no VAT split to show (older callers).
+    const hasVat = vatCalc.rate > 0 && vatCalc.vat > 0;
+    const subtotal = hasVat ? vatCalc.subtotal : Number(input.subtotalAmount) || vatCalc.subtotal;
+    const vatAmt = hasVat ? vatCalc.vat : Number(input.vatAmount) || 0;
+    const total = hasVat ? vatCalc.total : Number(input.totalAmount) || vatCalc.total;
+    ensureSpace(80);
+    const totalRow = (label: string, value: string, bold: boolean) => {
+      doc
+        .font(bold ? 'Helvetica-Bold' : 'Helvetica')
+        .fontSize(bold ? 11 : 9)
+        .fillColor(bold ? INK : MUTED)
+        .text(label, MX + 200, y, { width: 200, align: 'right' })
+        .text(value, COL.inc.x - 20, y, { width: COL.inc.w + 20, align: 'right' });
+      y += bold ? 20 : 15;
+    };
+    totalRow('Subtotal (ex VAT)', formatMoney(subtotal, ccy), false);
+    totalRow(
+      vatCalc.rate > 0 ? 'VAT ' + String(Math.round(vatCalc.rate * 100)) + '%' : 'VAT (none charged)',
+      formatMoney(vatAmt, ccy),
+      false
+    );
+    totalRow('Order total (incl VAT)', formatMoney(total, ccy), true);
+    y += 8;
 
     const lots = Array.isArray(input.lots) ? input.lots : [];
     if (lots.length) {

@@ -12,6 +12,7 @@ import {
 import { lookupAcceptedMap } from '@/lib/commercial/db';
 import { srmIdFromPo } from '@/lib/procurement/po-email';
 import type { PoLineItem } from '@/lib/procurement/types';
+import { computePoVat, poMoneyColumns, poVatMetadata, poVatRateOf } from '@/lib/procurement/po-vat';
 
 export const OPEN_SUPPLIER_PO_STATUSES = ['draft', 'sent', 'confirmed'] as const;
 
@@ -195,7 +196,7 @@ export async function repriceOpenSupplierPos(opts: {
   const supabase = getSupabaseServer();
   const hit = await supabase
     .from('purchase_orders')
-    .select('id, status, items, total_amount, metadata, supplier_id')
+    .select('id, status, items, total_amount, subtotal, tax_amount, metadata, supplier_id')
     .eq('buyer_profile_id', opts.profileId)
     .in('status', [...OPEN_SUPPLIER_PO_STATUSES])
     .limit(300);
@@ -222,10 +223,15 @@ export async function repriceOpenSupplierPos(opts: {
       items,
     });
     if (!priced.ok) continue;
+    // Re-pricing changes the goods, never the VAT the PO carries.
+    const rate = poVatRateOf(po);
+    const money = poMoneyColumns(computePoVat(priced.items, rate));
     const patch: Record<string, unknown> = {
-      items: priced.items,
-      total_amount: priced.total,
-      subtotal: priced.total,
+      items: money.items,
+      total_amount: money.total_amount,
+      subtotal: money.subtotal,
+      tax_amount: money.tax_amount,
+      metadata: { ...asObject(po.metadata), ...poVatMetadata(rate) },
       updated_at: now,
     };
     let upd = await supabase
@@ -235,6 +241,7 @@ export async function repriceOpenSupplierPos(opts: {
       .eq('buyer_profile_id', opts.profileId);
     if (upd.error && /column|schema cache/i.test(upd.error.message || '')) {
       delete patch.subtotal;
+      delete patch.tax_amount;
       upd = await supabase
         .from('purchase_orders')
         .update(patch as never)
