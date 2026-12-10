@@ -124,6 +124,24 @@ async function stockGet(request: NextRequest) {
       }
     }
 
+    // Back-orders (stock_allocations.qty_short, 20261211_stock_allocation.sql): available = on hand - allocated - short.
+    // Soft: before the migration is applied the table is absent and short is 0.
+    const shortMap = new Map<string, number>();
+    if (productIds.length) {
+      const { data: shorts, error: shortErr } = await supabase
+        .from('stock_allocations')
+        .select('product_id, warehouse_id, qty_short')
+        .eq('profile_id', companyId)
+        .eq('status', 'open')
+        .gt('qty_short', 0);
+      if (!shortErr) {
+        for (const r of (shorts || []) as Array<{ product_id: number; warehouse_id: number; qty_short: number }>) {
+          const k = r.product_id + ':' + r.warehouse_id;
+          shortMap.set(k, (shortMap.get(k) || 0) + Number(r.qty_short || 0));
+        }
+      }
+    }
+
     let levels = levelsRaw.map((l) => {
       const product = pMap[l.product_id] || null;
       const warehouse = l.warehouse_id ? wMap[l.warehouse_id] || null : null;
@@ -137,7 +155,8 @@ async function stockGet(request: NextRequest) {
         ...l,
         qty_on_hand: qty,
         qty_reserved: reserved,
-        qty_available: qty - reserved,
+        qty_short: l.lot_number ? 0 : shortMap.get(l.product_id + ':' + l.warehouse_id) || 0,
+        qty_available: qty - reserved - (l.lot_number ? 0 : shortMap.get(l.product_id + ':' + l.warehouse_id) || 0),
         reorder_level: reorder,
         is_low: qty <= reorder,
         product,

@@ -35,6 +35,8 @@ type StockLevel = {
   warehouse_id?: number | null;
   qty_on_hand: number;
   qty_reserved?: number;
+  /** Back-ordered: ordered but not covered by stock (orders are never refused). */
+  qty_short?: number;
   qty_available?: number;
   reorder_level?: number;
   is_low?: boolean;
@@ -869,7 +871,17 @@ function StockInner() {
                             )}
                           </td>
                           <td className="px-3 py-3 text-right text-neutral-600">
-                            {fmt(l.qty_available ?? l.qty_on_hand)}
+                            <span className={(l.qty_available ?? 0) < 0 ? 'font-bold text-red-700' : undefined}>
+                              {fmt(l.qty_available ?? l.qty_on_hand)}
+                            </span>
+                            {(Number(l.qty_reserved || 0) > 0 || Number(l.qty_short || 0) > 0) && (
+                              <div className="text-[10px] text-neutral-500 whitespace-nowrap">
+                                {fmt(Number(l.qty_reserved || 0))} allocated
+                                {Number(l.qty_short || 0) > 0 && (
+                                  <span className="text-red-700 font-semibold"> · short {fmt(Number(l.qty_short))}</span>
+                                )}
+                              </div>
+                            )}
                           </td>
                           <td className="px-3 py-3 text-xs font-mono text-neutral-500">
                             {[l.lot_number, l.bin_location].filter(Boolean).join(' · ') || '—'}

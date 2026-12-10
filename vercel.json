@@ -104,6 +104,10 @@
     {
       "path": "/api/cron/bfg-shop-callbacks",
       "schedule": "*/5 * * * *"
+    },
+    {
+      "path": "/api/inventory/allocations/alerts-cron",
+      "schedule": "0 5 * * *"
     }
   ],
   "rewrites": [

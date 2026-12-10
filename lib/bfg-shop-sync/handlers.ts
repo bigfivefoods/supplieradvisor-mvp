@@ -36,6 +36,7 @@ import {
 } from './money';
 import type { Row, SyncPorts } from './ports';
 import { applyShopOrderStock, type StockEvent, type StockOutcome } from './shop-order-stock';
+import { shortAlertText } from '@/lib/inventory/allocation-text';
 import type {
   Envelope,
   OrderCancelled,
@@ -147,6 +148,16 @@ async function stockForOrder(
       event,
       previous
     );
+    if (out.shorts?.length) {
+      // Orders are never refused for stock (Craig, 10 Dec 2026): tell Craig what is short so production can catch up.
+      const orderNo = order.order_number ? String(order.order_number) : reference;
+      await alertSoft(
+        ctx,
+        'stock_short',
+        'order accepted short of stock: ' + shortAlertText(out.shorts.map((s) => ({ name: s.name, qty: s.qty, ref: orderNo }))),
+        reference
+      );
+    }
     if (out.failures.length) {
       await alertSoft(
         ctx,
@@ -506,6 +517,12 @@ export async function handleOrderPlaced(ctx: HandlerCtx, d: OrderPlaced): Promis
     invoice_id: num(invoice.id),
     updated_at: nowIso(ctx),
   });
+
+  // 5. Stock: the order is confirmed, so allocate its lines (never refused; shortfalls are alerted).
+  const stockOut = await stockForOrder(ctx, order, d.reference, { kind: 'placed' }, { orderStatus: '', storedStatusVersion: undefined });
+  if (stockOut.meta) {
+    order = await store.updateOrder(pid, num(order.id), { metadata: { ...asMeta(order.metadata), stock: stockOut.meta }, updated_at: nowIso(ctx) });
+  }
 
   return {
     result: 'created',
