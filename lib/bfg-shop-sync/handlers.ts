@@ -801,23 +801,45 @@ export async function handleOrderCancelled(
 
 // ────────────────────────────── order.status ───────────────────────────────
 
-/** sales_orders.status from the shop fulfilment status (contract 4.5). */
+/**
+ * Fulfilment progress of sales_orders.status. A shop status event may move an order forward along this
+ * ladder but never backwards (10 Dec 2026: a shop `delivered` event rewrote a delivered order to `shipped`).
+ * invoiced / paid sit after confirmed: a received/confirmed event never rewrites them, a later dispatch still moves them to shipped.
+ */
+const SALES_ORDER_PROGRESS: Record<string, number> = {
+  draft: 0,
+  confirmed: 1,
+  invoiced: 2,
+  paid: 2,
+  processing: 3,
+  shipped: 4,
+  delivered: 5,
+  fulfilled: 5,
+  completed: 5,
+};
+
+/** sales_orders.status from the shop fulfilment status (contract 4.5). Never moves the order backwards. */
 export function mapFulfilmentStatus(current: string, fulfilment: string): string {
   // `cancelled` is owned by order.cancelled / order.refund only.
   if (current === 'cancelled') return current;
+  let target: string;
   switch (fulfilment) {
     case 'received':
     case 'confirmed':
-      // Never move an invoiced / paid (or further along) order backwards.
-      return ['invoiced', 'paid', 'processing', 'shipped'].includes(current) ? current : 'confirmed';
+      target = 'confirmed';
+      break;
     case 'processing':
     case 'dispatching': // shop "Dispatching": packed, being handed to the courier; not yet shipped
-      return current === 'shipped' ? current : 'processing';
+      target = 'processing';
+      break;
     case 'dispatched':
     case 'out_for_delivery':
+      target = 'shipped';
+      break;
     case 'delivered':
-    case 'completed': // shop "Completed": the order is done
-      return 'shipped';
+    case 'completed': // shop "Completed": comes after delivered, the order is done
+      target = 'delivered';
+      break;
     case 'on_hold':
     case 'delayed':
       // Shop exceptions: leave sales_orders.status as it is; promised_date still updates.
@@ -825,6 +847,10 @@ export function mapFulfilmentStatus(current: string, fulfilment: string): string
     default:
       return current;
   }
+  const currentRank = SALES_ORDER_PROGRESS[current];
+  const targetRank = SALES_ORDER_PROGRESS[target];
+  if (currentRank !== undefined && targetRank !== undefined && currentRank > targetRank) return current;
+  return target;
 }
 
 export async function handleOrderStatus(ctx: HandlerCtx, d: OrderStatus): Promise<HandlerOutput> {
@@ -853,7 +879,11 @@ export async function handleOrderStatus(ctx: HandlerCtx, d: OrderStatus): Promis
   const nextMeta: Row = { ...meta, shop_status_state_version: ctx.envelope.state_version };
   if (d.courier) nextMeta.courier = d.courier;
   if (d.tracking_reference) nextMeta.tracking = d.tracking_reference;
-  if (d.fulfilment_status === 'delivered' || d.fulfilment_status === 'completed') {
+  // delivered_at is set once: a repeat or later delivered/completed event never resets it.
+  if (
+    (d.fulfilment_status === 'delivered' || d.fulfilment_status === 'completed') &&
+    !(typeof meta.delivered_at === 'string' && meta.delivered_at)
+  ) {
     nextMeta.delivered_at = d.delivered_at || ctx.envelope.state_version;
   }
   const stockOut = await stockForOrder(ctx, order, d.reference, { kind: 'status', fulfilment: d.fulfilment_status }, { orderStatus: current, storedStatusVersion: meta.shop_status_state_version });

@@ -91,6 +91,7 @@ export function statusBadgeClass(status?: string | null) {
     case 'accepted':
     case 'confirmed':
     case 'fulfilled':
+    case 'delivered':
     case 'paid':
     case 'active':
     case 'resolved':

@@ -26,9 +26,12 @@ constant time. The signature is verified before the ±300 s timestamp window is 
 Shop order stages added after contract v1.0 are accepted on `order.status`:
 
 - `dispatching` → `processing` (packed, being handed to the courier; not yet shipped)
-- `completed` → `shipped`, and `metadata.delivered_at` is set as for `delivered`
+- `delivered` → `delivered` (fixed 10 Dec 2026: it used to be written as `shipped`, which downgraded orders already marked delivered in SupplierAdvisor®)
+- `completed` → `delivered`, and `metadata.delivered_at` is set as for `delivered`
 - `out_for_delivery` → `shipped` (already in v1.0)
 - `on_hold` and `delayed` leave `sales_orders.status` unchanged; `expected_delivery_date` still updates `promised_date`
+
+Status never moves backwards. The progress order is draft < confirmed / invoiced / paid < processing < shipped < delivered (= fulfilled, completed). A shop event that maps to an earlier status leaves `sales_orders.status` as it is. `metadata.delivered_at` is set once: a repeat or later delivered/completed event does not reset it. An order already `delivered` in SupplierAdvisor® with no stock marker is treated as covered, so a repeated delivered event posts no stock movement.
 
 ## Write paths
 

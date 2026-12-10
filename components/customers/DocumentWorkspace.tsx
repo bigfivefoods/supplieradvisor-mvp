@@ -136,7 +136,7 @@ const CONFIG: Record<
     title: 'Sales orders',
     description: 'Confirm customer orders with product lines. Fulfil and convert to invoices.',
     numberField: 'order_number',
-    statuses: ['draft', 'confirmed', 'processing', 'shipped', 'fulfilled', 'cancelled', 'invoiced'],
+    statuses: ['draft', 'confirmed', 'processing', 'shipped', 'delivered', 'fulfilled', 'cancelled', 'invoiced'],
     convertLabel: 'Convert to invoice',
     convertAction: 'convert_to_invoice',
   },
