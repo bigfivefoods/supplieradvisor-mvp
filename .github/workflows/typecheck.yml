@@ -302,6 +302,7 @@ jobs:
           npx --yes tsx lib/accounting/account-totals.test.ts
           npx --yes tsx lib/accounting/management-pack.test.ts
           npx --yes tsx lib/accounting/vat201.test.ts
+          npx --yes tsx lib/accounting/vat-capture.test.ts
           npx --yes tsx lib/accounting/one-sale-one-recognition.test.ts
       - name: Shared stock poster + PO goods receipt tests
         run: |
@@ -345,6 +346,10 @@ jobs:
         env:
           NO_DOUBLE_REVERSAL_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/stockposter
         run: npx --yes tsx lib/accounting/no-double-reversal-migration.test.ts
+      - name: Input VAT catch-up SQL and bank-VAT health check on a throwaway Postgres
+        env:
+          INPUT_VAT_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/stockposter
+        run: npx --yes tsx lib/accounting/input-vat-catch-up.pg.test.ts
 
   trade-portal-db:
     name: trade portal Postgres

@@ -262,7 +262,7 @@ export async function postPoReceiptBooks(opts: {
 
   const { data: poRow } = await supabase
     .from('purchase_orders')
-    .select('id, po_number, supplier_name, currency, metadata')
+    .select('id, po_number, supplier_name, currency, metadata, items, subtotal, total_amount, tax_amount')
     .eq('id', poId)
     .eq('buyer_profile_id', opts.companyId)
     .maybeSingle();
@@ -271,7 +271,8 @@ export async function postPoReceiptBooks(opts: {
   const { postBalancedJournal, resolveCoaAccountIdByCode } = await import('@/lib/accounting/post-journal');
   const { INVENTORY_CODE } = await import('@/lib/accounting/inventory-cogs');
   const { resolvePartyControlAccountId } = await import('@/lib/accounting/party-gl-accounts');
-  const { poInventoryJournalLines } = await import('@/lib/accounting/po-accept-books');
+  const { poInventoryJournalLines, poVatForAmount, poSupplierVatNumber, poInventoryAmount } = await import('@/lib/accounting/po-accept-books');
+  const { INPUT_VAT_ACCOUNT_CODE } = await import('@/lib/accounting/vat-capture');
   const inventoryId = await resolveCoaAccountIdByCode(opts.companyId, INVENTORY_CODE);
   const srmId = Number(meta.srm_supplier_id || 0);
   const supplierName = po.supplier_name ? String(po.supplier_name) : null;
@@ -286,6 +287,17 @@ export async function postPoReceiptBooks(opts: {
     return { status: 'pending', journalId: null, amount, error: 'COA missing Inventory (1140) or AP' };
   }
   const poNumber = po.po_number ? String(po.po_number) : `PO-${poId}`;
+  // Input VAT: this receipt's share of the PO's VAT, when the supplier is VAT-registered.
+  const vat = poVatForAmount({
+    amount,
+    poGoodsExVat: poInventoryAmount(po),
+    poTaxAmount: po.tax_amount as number | string | null,
+    supplierVatNumber: await poSupplierVatNumber(opts.companyId, { ...po, metadata: meta }),
+  });
+  const vatAccountId = vat > 0 ? await resolveCoaAccountIdByCode(opts.companyId, INPUT_VAT_ACCOUNT_CODE) : null;
+  if (vat > 0 && !vatAccountId) {
+    return { status: 'pending', journalId: null, amount, error: 'COA missing VAT input (1150)' };
+  }
   const memo = `GRN ${String(r.receipt_ref)} · ${poNumber} inventory${supplierName ? ` · ${supplierName}` : ''}`.slice(0, 500);
   const posted = await postBalancedJournal({
     profileId: opts.companyId,
@@ -303,6 +315,8 @@ export async function postPoReceiptBooks(opts: {
       purchase_order_id: poId,
       po_number: poNumber,
       amount,
+      vat,
+      total_inc_vat: Math.round((amount + vat) * 100) / 100,
       supplier_name: supplierName,
     },
     lines: poInventoryJournalLines({
@@ -312,6 +326,8 @@ export async function postPoReceiptBooks(opts: {
       memo,
       counterparty: supplierName,
       purchaseOrderId: poId,
+      vat,
+      vatAccountId,
     }),
   });
   if (!posted.ok) {
