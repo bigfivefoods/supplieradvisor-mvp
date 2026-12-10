@@ -271,7 +271,7 @@ export async function postPoReceiptBooks(opts: {
   const { postBalancedJournal, resolveCoaAccountIdByCode } = await import('@/lib/accounting/post-journal');
   const { INVENTORY_CODE } = await import('@/lib/accounting/inventory-cogs');
   const { resolvePartyControlAccountId } = await import('@/lib/accounting/party-gl-accounts');
-  const { poInventoryJournalLines, poVatForAmount, poSupplierVatNumber, poInventoryAmount } = await import('@/lib/accounting/po-accept-books');
+  const { poInventoryJournalLines, poVatForAmount, poSupplierVatNumber, poInventoryAmount, poInputVatAlreadyClaimed, PO_INPUT_VAT_ALREADY_CLAIMED_KEY } = await import('@/lib/accounting/po-accept-books');
   const { INPUT_VAT_ACCOUNT_CODE } = await import('@/lib/accounting/vat-capture');
   const inventoryId = await resolveCoaAccountIdByCode(opts.companyId, INVENTORY_CODE);
   const srmId = Number(meta.srm_supplier_id || 0);
@@ -293,6 +293,8 @@ export async function postPoReceiptBooks(opts: {
     poGoodsExVat: poInventoryAmount(po),
     poTaxAmount: po.tax_amount as number | string | null,
     supplierVatNumber: await poSupplierVatNumber(opts.companyId, { ...po, metadata: meta }),
+    // VAT already claimed (catch-up journals): Dr 1140 ex VAT, Cr payables ex VAT, no 1150.
+    inputVatAlreadyClaimed: poInputVatAlreadyClaimed(meta),
   });
   const vatAccountId = vat > 0 ? await resolveCoaAccountIdByCode(opts.companyId, INPUT_VAT_ACCOUNT_CODE) : null;
   if (vat > 0 && !vatAccountId) {
@@ -317,6 +319,7 @@ export async function postPoReceiptBooks(opts: {
       amount,
       vat,
       total_inc_vat: Math.round((amount + vat) * 100) / 100,
+      ...(poInputVatAlreadyClaimed(meta) ? { input_vat_already_claimed: meta[PO_INPUT_VAT_ALREADY_CLAIMED_KEY] } : {}),
       supplier_name: supplierName,
     },
     lines: poInventoryJournalLines({

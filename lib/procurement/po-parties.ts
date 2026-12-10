@@ -13,6 +13,7 @@ import type {
   PoPdfParty,
 } from '@/lib/procurement/po-document-pdf';
 import { normalizePoItems } from '@/lib/procurement/types';
+import { computePoVat, poMoneyColumns, poVatRateOf } from '@/lib/procurement/po-vat';
 import { batchLineIndex } from '@/lib/portals/supplier-portal-party';
 
 export const SAFE_PROFILE_COLUMNS =
@@ -357,9 +358,12 @@ export async function assemblePurchaseOrderPdfInput(opts: {
   const currency = String(opts.po.currency || 'ZAR').toUpperCase();
   const normalized = normalizePoItems(opts.po.items || []);
   let items = 'items' in normalized ? normalized.items : [];
-  let total =
-    Number(opts.po.total_amount) ||
-    ('total' in normalized ? normalized.total : 0);
+  // The PO's own VAT rate (0 when it carries none). Prices are ex VAT; total_amount is incl VAT.
+  const vatRate = poVatRateOf({
+    tax_amount: opts.po.tax_amount,
+    subtotal: opts.po.subtotal,
+    metadata: opts.po.metadata,
+  });
   try {
     const { isOpenUnreceivedPo, priceSupplierPoItems } = await import(
       '@/lib/commercial/po-price'
@@ -374,13 +378,14 @@ export async function assemblePurchaseOrderPdfInput(opts: {
         items,
       });
       if (priced.ok) {
+        const money = poMoneyColumns(computePoVat(priced.items, vatRate));
         items = priced.items;
-        total = priced.total;
         const supabase = getSupabaseServer();
         const patch: Record<string, unknown> = {
-          items: priced.items,
-          total_amount: priced.total,
-          subtotal: priced.total,
+          items: money.items,
+          total_amount: money.total_amount,
+          subtotal: money.subtotal,
+          tax_amount: money.tax_amount,
           updated_at: new Date().toISOString(),
         };
         const upd = await supabase
@@ -390,6 +395,7 @@ export async function assemblePurchaseOrderPdfInput(opts: {
           .eq('buyer_profile_id', opts.companyId);
         if (upd.error && /column|schema cache/i.test(upd.error.message || '')) {
           delete patch.subtotal;
+          delete patch.tax_amount;
           await supabase
             .from('purchase_orders')
             .update(patch as never)
@@ -401,6 +407,8 @@ export async function assemblePurchaseOrderPdfInput(opts: {
   } catch {
     /* keep stored totals if catalogue is unavailable */
   }
+  const vatTotals = computePoVat(items, vatRate);
+  const total = vatTotals.total;
   const supplier: PoPdfParty = {
     ...supplierParty,
     email: to || supplierParty.email || null,
@@ -435,8 +443,11 @@ export async function assemblePurchaseOrderPdfInput(opts: {
         : null,
       currency,
       notes: opts.po.description ? String(opts.po.description) : null,
-      items,
+      items: vatTotals.items,
       lots,
+      vatRate,
+      subtotalAmount: vatTotals.subtotal,
+      vatAmount: vatTotals.vat,
       totalAmount: total,
       buyer,
       supplier,

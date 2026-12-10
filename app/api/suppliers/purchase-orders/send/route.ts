@@ -151,6 +151,17 @@ export async function POST(request: NextRequest) {
       buyerName,
       number,
       totalLabel: formatMoney(total, currency),
+      subtotalLabel:
+        assembled.input.vatAmount && assembled.input.vatAmount > 0
+          ? formatMoney(Number(assembled.input.subtotalAmount || 0), currency)
+          : null,
+      vatLabel:
+        assembled.input.vatAmount && assembled.input.vatAmount > 0
+          ? 'VAT ' +
+            String(Math.round(Number(assembled.input.vatRate || 0) * 100)) +
+            '%: ' +
+            formatMoney(Number(assembled.input.vatAmount), currency)
+          : null,
       promisedDate: po.promised_date
         ? String(po.promised_date).slice(0, 10)
         : null,

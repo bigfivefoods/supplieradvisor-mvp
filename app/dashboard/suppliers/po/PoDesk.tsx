@@ -37,6 +37,14 @@ import {
   poStatusBadgeClass,
   type PoLineItem,
 } from '@/lib/procurement/types';
+import {
+  SA_VAT_RATE,
+  VAT_TREATMENTS,
+  VAT_TREATMENT_LABEL,
+  computePoVat,
+  defaultPoVatRate,
+  normalizeVatTreatment,
+} from '@/lib/procurement/po-vat';
 import { purchaseOrderWhatsAppText } from '@/lib/invites/whatsapp';
 import WhatsAppShareButton from '@/components/ui/WhatsAppShareButton';
 import {
@@ -172,6 +180,8 @@ type BookSupplier = {
   contact_name?: string | null;
   email?: string | null;
   payment_terms?: string | null;
+  vat_number?: string | null;
+  metadata?: Record<string, unknown> | null;
 };
 
 type PurchaseOrder = {
@@ -186,6 +196,8 @@ type PurchaseOrder = {
   po_number?: string | null;
   order_number?: string | null;
   total_amount?: number | null;
+  subtotal?: number | null;
+  tax_amount?: number | null;
   status: string;
   production_status?: string | null;
   description?: string | null;
@@ -404,12 +416,21 @@ function PoInner() {
   });
   const [busyId, setBusyId] = useState<number | null>(null);
 
-  const totalAmount = useMemo(
-    () => lineItems.reduce((sum, i) => sum + Number(i.quantity) * Number(i.unit_price), 0),
-    [lineItems]
-  );
-
   const selectedSupplier = suppliers.find((s) => s.id === selectedSrmId) || null;
+
+  /** VAT: line prices are ex VAT. 15% by default for a VAT-registered supplier; escrow stays ex VAT. */
+  const [vatRateChoice, setVatRateChoice] = useState<number | null>(null);
+  const supplierVatNumber =
+    selectedSupplier?.vat_number ??
+    ((selectedSupplier?.metadata?.book_profile as { vat_number?: string } | undefined)?.vat_number ?? null);
+  const supplierDefaultVatRate = defaultPoVatRate(supplierVatNumber);
+  const poVatRate = useEscrow ? 0 : (vatRateChoice ?? supplierDefaultVatRate);
+  const poVat = useMemo(
+    () => computePoVat(lineItems.filter((i) => String(i.item_name || '').trim()), poVatRate),
+    [lineItems, poVatRate]
+  );
+  /** Order total including VAT. */
+  const totalAmount = poVat.total;
 
   const openHubOrders = useMemo(() => {
     return purchaseOrders.filter((p) => {
@@ -1246,6 +1267,7 @@ function PoInner() {
           supplierProfileId: selectedSupplier.linked_profile_id || null,
           supplier_name: selectedSupplier.trading_name || null,
           items: validItems,
+          vatRate: wantEscrow ? 0 : poVatRate,
           description,
           promised_date: promisedDate || null,
           payment_terms: paymentTerms || null,
@@ -3022,6 +3044,30 @@ function PoInner() {
                       >
                         <Trash2 className="w-4 h-4" />
                       </button>
+                      {poVatRate > 0 && (
+                        <div className="col-span-12 flex flex-wrap items-center gap-2 text-xs text-neutral-600">
+                          <label htmlFor={'po-vat-' + idx}>VAT treatment</label>
+                          <select
+                            id={'po-vat-' + idx}
+                            className="input !p-1.5 !text-xs w-auto"
+                            value={normalizeVatTreatment(item.vat_treatment)}
+                            onChange={(e) => {
+                              const u = [...lineItems];
+                              u[idx] = { ...u[idx], vat_treatment: normalizeVatTreatment(e.target.value) };
+                              setLineItems(u);
+                            }}
+                          >
+                            {VAT_TREATMENTS.map((t) => (
+                              <option key={t} value={t}>
+                                {VAT_TREATMENT_LABEL[t]}
+                              </option>
+                            ))}
+                          </select>
+                          <span className="tabular-nums">
+                            VAT {(poVat.items.find((_, k) => k === idx)?.vat_amount ?? 0).toFixed(2)} · incl. {(poVat.items.find((_, k) => k === idx)?.line_total_incl_vat ?? 0).toFixed(2)}
+                          </span>
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -3276,12 +3322,34 @@ function PoInner() {
           <div className="lg:col-span-2 space-y-4">
             <div className="bg-white border border-[#00b4d8]/25 rounded-3xl p-6 bg-gradient-to-br from-white to-[#00b4d8]/[0.06]">
               <div className="text-xs text-neutral-400 uppercase tracking-wide font-semibold">
-                Order total
+                Order total (incl. VAT)
               </div>
               <div className="text-4xl font-black tracking-tighter mt-1 text-slate-800">
                 {poCurrency}{' '}
-                {totalAmount.toLocaleString(undefined, { maximumFractionDigits: 2 })}
+                {totalAmount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
               </div>
+              <dl className="mt-2 text-xs text-neutral-600 space-y-0.5" data-testid="po-vat-summary">
+                <div className="flex justify-between">
+                  <dt>Subtotal (ex VAT)</dt>
+                  <dd className="tabular-nums">{poVat.subtotal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</dd>
+                </div>
+                <div className="flex justify-between">
+                  <dt>{poVatRate > 0 ? 'VAT @@{Math.round(poVatRate * 100)}%' : 'VAT (none charged)'}</dt>
+                  <dd className="tabular-nums">{poVat.vat.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</dd>
+                </div>
+              </dl>
+              {selectedSupplier && !useEscrow && (
+                <label className="mt-2 flex items-center gap-2 text-xs text-neutral-600">
+                  <input
+                    type="checkbox"
+                    checked={poVatRate > 0}
+                    disabled={!supplierDefaultVatRate}
+                    onChange={(e) => setVatRateChoice(e.target.checked ? SA_VAT_RATE : 0)}
+                  />
+                  Charge VAT at 15%
+                  {!supplierDefaultVatRate ? ' (supplier has no VAT number on file)' : ''}
+                </label>
+              )}
               {useEscrow && (
                 <div className="text-sm text-[#0077b6] mt-2 font-medium">
                   {escrowAsset === 'usdc'
@@ -3393,6 +3461,9 @@ function PoInner() {
                         {formatMoneyDisplay(Number(po.total_amount || 0), po.currency || 'ZAR', {
                           compact: false,
                         })}
+                        {Number(po.tax_amount || 0) > 0 && (
+                          <span className="ml-1 text-[10px] font-semibold text-slate-500">incl. VAT</span>
+                        )}
                       </div>
                     </button>
                   </article>
@@ -3493,6 +3564,14 @@ function PoInner() {
                                 compact: false,
                               })}
                             </span>
+                            {Number(po.tax_amount || 0) > 0 && (
+                              <span className="text-xs text-neutral-500">
+                                {' '}incl. VAT{' '}
+                                {formatMoneyDisplay(Number(po.tax_amount || 0), po.currency || 'ZAR', {
+                                  compact: false,
+                                })}
+                              </span>
+                            )}
                             {poDeliveryLabel(po)}
                             {String(po.order_kind || '').toLowerCase() === 'hub' &&
                             po.call_off_window_end

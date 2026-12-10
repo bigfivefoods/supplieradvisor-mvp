@@ -1,3 +1,4 @@
+import { normalizeVatTreatment } from '@/lib/procurement/po-vat';
 /**
  * Off-chain purchase order status machine (app layer).
  * On-chain POEscrowV2 is separate — never gate reviews only on chain enum.
@@ -204,6 +205,10 @@ export type PoLineItem = {
   uom?: string | null;
   primary_image_url?: string | null;
   line_total?: number;
+  /** standard (default), zero_rated or exempt. Unit prices are ex VAT. */
+  vat_treatment?: 'standard' | 'zero_rated' | 'exempt';
+  /** VAT on this line (ex-VAT line total x rate for standard lines). Set by computePoVat. */
+  vat_amount?: number;
 };
 
 export function normalizePoItems(
@@ -251,6 +256,7 @@ export function normalizePoItems(
       primary_image_url:
         row.primary_image_url != null ? String(row.primary_image_url) : null,
       line_total,
+      vat_treatment: normalizeVatTreatment(row.vat_treatment),
     });
   }
 

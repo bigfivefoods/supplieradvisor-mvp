@@ -241,7 +241,29 @@ export function poInventoryJournalLines(opts: {
 }
 
 /**
- * Input VAT for a PO amount (the whole PO on accept, or a goods receipt's share).
+ * PO metadata key set by a correction when the PO's input VAT was already claimed in earlier
+ * journals (for example the co-packer bank-payment catch-up, which moved 15/115 of the gross
+ * payments out of supplier payables into 1150). Value: { journals: string[], tag: string }.
+ */
+export const PO_INPUT_VAT_ALREADY_CLAIMED_KEY = 'input_vat_already_claimed';
+
+/**
+ * True when the PO says its input VAT was already claimed. Receipts and accept-time books then post
+ * no 1150 line: Dr 1140 goods ex VAT, Cr supplier payables goods ex VAT. The supplier payments already
+ * sit in payables net of the claimed VAT, so this clears them without claiming the VAT a second time.
+ */
+export function poInputVatAlreadyClaimed(metadata: unknown): boolean {
+  if (!metadata || typeof metadata !== 'object') return false;
+  const v = (metadata as Record<string, unknown>)[PO_INPUT_VAT_ALREADY_CLAIMED_KEY];
+  if (v === true) return true;
+  if (v && typeof v === 'object') {
+    const journals = (v as Record<string, unknown>).journals;
+    return Array.isArray(journals) ? journals.length > 0 : true;
+  }
+  return false;
+}
+
+/** Input VAT for a PO amount (the whole PO on accept, or a goods receipt's share).
  * Applies only when the PO carries VAT and the supplier is VAT-registered; otherwise 0.
  */
 export function poVatForAmount(opts: {
@@ -249,7 +271,10 @@ export function poVatForAmount(opts: {
   poGoodsExVat: number;
   poTaxAmount?: number | string | null;
   supplierVatNumber?: string | null;
+  /** The PO's input VAT was already claimed elsewhere (see poInputVatAlreadyClaimed): post no 1150. */
+  inputVatAlreadyClaimed?: boolean;
 }): number {
+  if (opts.inputVatAlreadyClaimed) return 0;
   const split = poVatSplit({
     goodsExVat: opts.poGoodsExVat,
     poTaxAmount: opts.poTaxAmount,
@@ -618,6 +643,7 @@ export async function applyPoAcceptBooks(opts: {
       poGoodsExVat: amount,
       poTaxAmount: po.tax_amount as number | string | null,
       supplierVatNumber: await poSupplierVatNumber(opts.companyId, po),
+      inputVatAlreadyClaimed: poInputVatAlreadyClaimed(meta),
     });
     const vatAccountId = vat > 0 ? await resolveCoaAccountIdByCode(opts.companyId, INPUT_VAT_ACCOUNT_CODE) : null;
     if (vat > 0 && !vatAccountId) {
@@ -645,6 +671,7 @@ export async function applyPoAcceptBooks(opts: {
         amount,
         vat,
         total_inc_vat: round2(amount + vat),
+        ...(poInputVatAlreadyClaimed(meta) ? { input_vat_already_claimed: meta[PO_INPUT_VAT_ALREADY_CLAIMED_KEY] } : {}),
         supplier_name: supplierName,
       },
       lines: poInventoryJournalLines({
