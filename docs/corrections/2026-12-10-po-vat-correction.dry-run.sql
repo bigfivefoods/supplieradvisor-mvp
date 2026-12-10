@@ -9,6 +9,7 @@ with open_pos as (
     and p.status in ('sent', 'accepted')
     and (p.metadata->>'inventory_journal_id') is null
     and not exists (select 1 from public.po_receipt_lines r where r.po_id = p.id)
+    and p.po_number in ('PO-20261009-C13W', 'PO-20261028-JVLR', 'PO-20261208-L0YS')
     and coalesce(p.metadata->>'po_vat_correction', '') = ''
 ), supplier as (
   select s.id, s.vat_number from public.srm_suppliers s where s.id = 12 and s.profile_id = 102
@@ -18,8 +19,9 @@ select o.id, o.po_number, o.status,
        o.tax_amount      as before_tax,
        o.total_amount    as before_total,
        round(coalesce(nullif(o.subtotal, 0), o.total_amount), 2)                         as after_subtotal,
-       round(coalesce(nullif(o.subtotal, 0), o.total_amount) * 0.15, 2)                  as after_tax,
-       round(coalesce(nullif(o.subtotal, 0), o.total_amount) + round(coalesce(nullif(o.subtotal, 0), o.total_amount) * 0.15, 2), 2) as after_total,
+       case when coalesce(o.tax_amount, 0) > 0 then o.tax_amount else round(coalesce(nullif(o.subtotal, 0), o.total_amount) * 0.15, 2) end as after_tax,
+       round(coalesce(nullif(o.subtotal, 0), o.total_amount) + case when coalesce(o.tax_amount, 0) > 0 then o.tax_amount else round(coalesce(nullif(o.subtotal, 0), o.total_amount) * 0.15, 2) end, 2) as after_total,
+       o.po_number in ('PO-20261009-C13W', 'PO-20261028-JVLR')                         as input_vat_already_claimed,
        (select vat_number from supplier)                                                  as supplier_vat_number
 from open_pos o
 order by o.id;

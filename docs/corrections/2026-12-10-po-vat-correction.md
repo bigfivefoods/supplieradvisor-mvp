@@ -1,6 +1,6 @@
 # Purchase orders without VAT: correction (dry run, not applied)
 
-Status: dry run only. Nothing here has been run against production. Applying needs Craig's explicit approval.
+Status: approved by Craig on 10 Dec 2026 at 13:37 SAST: option A (prices ex VAT), the double-claim guard, and applying once after PR #356 is deployed, to the three POs below only.
 Tag for the apply script: `po-vat-correction-2026-12-10`.
 
 ## What went wrong
@@ -37,3 +37,9 @@ The first three were booked at accept time before this change and their VAT was 
 
 - `2026-12-10-po-vat-correction.dry-run.sql`: read-only SELECT of before and after. Run on production on 10 Dec 2026, it returned exactly the three rows above.
 - `2026-12-10-po-vat-correction.apply.sql`: option A update, guarded so each PO changes once (`metadata.po_vat_correction`), only for sent or accepted POs with no books and no receipts, and only for a supplier with a South African VAT number. No journals are posted. Not run.
+
+## Decisions taken (10 Dec 2026, 13:37 SAST)
+
+1. Price basis: option A, PO cost prices are ex VAT and 15% is added.
+2. Guard: PO-20261009-C13W and PO-20261028-JVLR get `metadata.input_vat_already_claimed` (journals JE-01397, JE-01399, JE-01401, JE-01403). Their receipts post **Dr 1140 goods ex VAT, Cr co-packer payables goods ex VAT, no 1150 line**. The co-packer payments were debited to payables gross and the catch-up already moved 15/115 of them out of payables into 1150, so payables hold the payments net of VAT; crediting payables with the ex-VAT goods clears them and the VAT is claimed once. The PO document still shows VAT and the incl. VAT total. PO-20261208-L0YS is unpaid and not flagged, so its receipt posts Dr 1140 R38,677.50, Dr 1150 R5,801.63, Cr payables R44,479.13.
+3. The apply script is scoped to the three PO numbers and runs once after the fix is in production.
