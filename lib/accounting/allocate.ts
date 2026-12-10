@@ -1,7 +1,12 @@
+import { bankCogsDecision, matchKnownSupplier, poDepositCheck } from '@/lib/accounting/purchase-to-pay';
+import {
+  loadKnownSuppliers,
+  recordPoDepositFromBank,
+  supplierForApAccount,
+} from '@/lib/accounting/purchase-to-pay-server';
 import { getSupabaseServer } from '@/lib/supabase/server-client';
 import {
   decideQuotedShopInvoiceReceipt,
-  directCogsAllocationBlocked,
   findExistingSettlementForReceipt,
   invoiceRefsInText,
   type SettlementCandidate,
@@ -800,6 +805,10 @@ export type AllocateParams = {
   confirmNotInvoiced?: boolean;
   /** Post a payment straight to a COGS account on a company that relieves COGS per sale. */
   allowDirectCogs?: boolean;
+  /** Written reason for a COGS override (required when the payee is a set-up supplier). */
+  cogsOverrideReason?: string | null;
+  /** Payment to a supplier's 2180 account that is a deposit / prepayment on this PO. */
+  purchaseOrderId?: number | null;
 };
 
 /**
@@ -811,9 +820,11 @@ export type AllocateParams = {
  * amount is signed: +in, −out
  */
 export async function allocateBankTransaction(params: AllocateParams): Promise<
-  | { ok: true; journalId: number; entryNumber: string }
-  | { ok: false; error: string; status: number }
+  | { ok: true; journalId: number; entryNumber: string; poDepositId?: number | string | null }
+  | { ok: false; error: string; status: number; suggestedGlAccountId?: number | null }
 > {
+  let depositPo: { poId: number; supplierId: number | null } | null = null;
+  let cogsOverrideNote: string | null = null;
   const supabase = getSupabaseServer();
   const { data: txn, error: txnErr } = await supabase
     .from('bank_transactions')
@@ -998,6 +1009,24 @@ export async function allocateBankTransaction(params: AllocateParams): Promise<
       String(glAcct?.subtype || '').toLowerCase() === 'payable' ||
       (hyphen && String(glAcct?.account_type || '').toLowerCase() === 'liability');
     if (isSupplierApAccountCode(glCode) || (hyphen && payable)) {
+      if (params.purchaseOrderId && Number(params.purchaseOrderId) > 0) {
+        const poId = Number(params.purchaseOrderId);
+        const [{ data: po }, supplier] = await Promise.all([
+          supabase
+            .from('purchase_orders')
+            .select('id, buyer_profile_id, supplier_id, supplier_name, status')
+            .eq('id', poId)
+            .maybeSingle(),
+          supplierForApAccount(params.profileId, { id: Number(glAcct?.id || 0), code: glCode }),
+        ]);
+        const check = poDepositCheck({
+          po: (po || null) as Parameters<typeof poDepositCheck>[0]['po'],
+          profileId: params.profileId,
+          supplier: supplier ? { id: supplier.id, name: supplier.name } : null,
+        });
+        if (!check.ok) return { ok: false, error: check.error, status: 422 };
+        depositPo = { poId, supplierId: supplier?.id ?? null };
+      }
       const supplierMatch = await matchBankOutflowToSupplierAccount({
         profileId: params.profileId,
         bankTxnId: params.bankTxnId,
@@ -1007,13 +1036,28 @@ export async function allocateBankTransaction(params: AllocateParams): Promise<
       });
       if (supplierMatch) return supplierMatch;
     } else {
-      if (
-        directCogsAllocationBlocked({
-          accountType: glAcct?.account_type != null ? String(glAcct.account_type) : null,
-          perpetualCogs: await usesPerpetualCogs(params.profileId),
-          override: params.allowDirectCogs,
-        })
-      ) {
+      const knownSupplier = matchKnownSupplier(
+        {
+          description: String(txn.description || ''),
+          reference: String(txn.reference || ''),
+          counterparty: String(params.counterparty || txn.counterparty_name || ''),
+        },
+        await loadKnownSuppliers(params.profileId)
+      );
+      const cogs = bankCogsDecision({
+        account: { code: glCode, accountType: glAcct?.account_type != null ? String(glAcct.account_type) : null },
+        perpetualCogs: await usesPerpetualCogs(params.profileId),
+        supplier: knownSupplier,
+        override: params.allowDirectCogs,
+        reason: params.cogsOverrideReason,
+      });
+      if (cogs.blocked && cogs.supplierId) {
+        return { ok: false, error: cogs.error, status: 409, suggestedGlAccountId: cogs.suggestedGlAccountId };
+      }
+      if (!cogs.blocked && cogs.overridden) {
+        cogsOverrideNote = String(params.cogsOverrideReason || 'override').slice(0, 300);
+      }
+      if (cogs.blocked) {
         return {
           ok: false,
           error: 'Cost of goods sold is booked from stock on each sale here, so a stock payment coded straight to COGS would count the cost twice. Code supplier and co-packer payments to the supplier\'s payables account (2180-…) or to Inventory 1140.',
@@ -1085,6 +1129,8 @@ export async function allocateBankTransaction(params: AllocateParams): Promise<
     metadata: {
       bank_transaction_id: txn.id,
       bank_account_id: txn.bank_account_id,
+      ...(depositPo ? { po_deposit: true, purchase_order_id: depositPo.poId } : {}),
+      ...(cogsOverrideNote ? { cogs_override_reason: cogsOverrideNote } : {}),
       ...(settleExistingRecognition
         ? {
             settles_shop_invoice: settleExistingRecognition.shopInvoice,
@@ -1099,6 +1145,8 @@ export async function allocateBankTransaction(params: AllocateParams): Promise<
       credit: l.credit,
       memo: l.memo,
       counterparty: l.counterparty,
+      purchaseOrderId:
+        depositPo && Number(l.account_id) === Number(params.glAccountId) ? depositPo.poId : null,
     })),
   });
   if (!posted.ok) {
@@ -1132,7 +1180,23 @@ export async function allocateBankTransaction(params: AllocateParams): Promise<
   }
 
   invalidateLearnedPatterns(params.profileId);
-  return { ok: true, journalId: entry.id, entryNumber };
+  let poDepositId: number | string | null = null;
+  if (depositPo) {
+    const dep = await recordPoDepositFromBank({
+      profileId: params.profileId,
+      poId: depositPo.poId,
+      bankTxnId: txn.id,
+      journalId: entry.id,
+      amount,
+      date: entryDate,
+      reference: (txn.reference as string | null) || (txn.description as string | null) || null,
+      supplierId: depositPo.supplierId,
+      createdBy: params.privyUserId || null,
+    });
+    if (dep.ok) poDepositId = dep.paymentId;
+    else console.warn('[allocate] PO deposit record', dep.error);
+  }
+  return { ok: true, journalId: entry.id, entryNumber, poDepositId };
 }
 
 /**

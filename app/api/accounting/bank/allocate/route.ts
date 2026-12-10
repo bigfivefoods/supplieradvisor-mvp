@@ -197,10 +197,18 @@ export async function POST(request: NextRequest) {
         taxCode: body.tax_code ? String(body.tax_code) : null,
         confirmNotInvoiced: body.confirm_not_invoiced === true,
         allowDirectCogs: body.allow_direct_cogs === true,
+        cogsOverrideReason: body.cogs_override_reason ? String(body.cogs_override_reason).slice(0, 300) : null,
+        purchaseOrderId: body.purchase_order_id ? Number(body.purchase_order_id) : null,
       });
 
       if (!result.ok) {
-        return NextResponse.json({ error: result.error }, { status: result.status });
+        return NextResponse.json(
+          {
+            error: result.error,
+            ...(result.suggestedGlAccountId ? { suggested_gl_account_id: result.suggestedGlAccountId } : {}),
+          },
+          { status: result.status }
+        );
       }
 
       return NextResponse.json({
@@ -370,10 +378,18 @@ export async function POST(request: NextRequest) {
       taxCode: body.tax_code ? String(body.tax_code) : null,
       confirmNotInvoiced: body.confirm_not_invoiced === true,
       allowDirectCogs: body.allow_direct_cogs === true,
+        cogsOverrideReason: body.cogs_override_reason ? String(body.cogs_override_reason).slice(0, 300) : null,
+        purchaseOrderId: body.purchase_order_id ? Number(body.purchase_order_id) : null,
     });
 
     if (!result.ok) {
-      return NextResponse.json({ error: result.error }, { status: result.status });
+      return NextResponse.json(
+          {
+            error: result.error,
+            ...(result.suggestedGlAccountId ? { suggested_gl_account_id: result.suggestedGlAccountId } : {}),
+          },
+          { status: result.status }
+        );
     }
 
     void auditLog({
@@ -395,6 +411,7 @@ export async function POST(request: NextRequest) {
       success: true,
       journalId: result.journalId,
       entryNumber: result.entryNumber,
+      poDepositId: result.poDepositId ?? null,
     });
   } catch (e: unknown) {
     return NextResponse.json(

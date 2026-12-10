@@ -18,6 +18,44 @@ import { auditLog } from '@/lib/audit/log';
 import { isPeriodLocked } from '@/lib/accounting/period-lock';
 import { validatePostableLines, findExistingReversal, isAlreadyReversedRefusal } from '@/lib/accounting/post-journal';
 import { invalidateLearnedPatterns } from '@/lib/banking/learning';
+import { manualCogsJournalDecision } from '@/lib/accounting/purchase-to-pay';
+
+/**
+ * Manual journals to cost of sales need a written reason (or an owner/admin override).
+ * Cost of sales is posted automatically from stock on each sale; supplier payments go to 2180.
+ */
+async function manualCogsGuard(opts: {
+  companyId: number;
+  lines: Array<{ account_id?: number | string; debit?: number | string; credit?: number | string }>;
+  reason?: unknown;
+  adminOverride?: unknown;
+  role?: string | null;
+}): Promise<NextResponse | null> {
+  const ids = [...new Set(opts.lines.map((l) => Number(l.account_id)).filter((n) => n > 0))];
+  if (!ids.length) return null;
+  const { data: accts } = await getSupabaseServer()
+    .from('chart_of_accounts')
+    .select('id, code, account_type')
+    .eq('profile_id', opts.companyId)
+    .in('id', ids);
+  const byId = new Map((accts || []).map((a) => [Number(a.id), a]));
+  const decision = manualCogsJournalDecision({
+    lines: opts.lines.map((l) => {
+      const a = byId.get(Number(l.account_id));
+      return {
+        code: a?.code != null ? String(a.code) : null,
+        accountType: a?.account_type != null ? String(a.account_type) : null,
+        debit: Number(l.debit || 0),
+        credit: Number(l.credit || 0),
+      };
+    }),
+    reason: opts.reason != null ? String(opts.reason) : null,
+    role: opts.role || null,
+    adminOverride: opts.adminOverride === true,
+  });
+  if (decision.ok) return null;
+  return NextResponse.json({ error: decision.error, code: 'COGS_REASON_REQUIRED' }, { status: decision.status });
+}
 import {
   journalIsReversed,
   resolveLivePostedJournal,
@@ -151,6 +189,15 @@ async function journalsPost(request: NextRequest) {
       );
     }
 
+    const cogsBlock = await manualCogsGuard({
+      companyId,
+      lines,
+      reason: body.cogs_reason,
+      adminOverride: body.cogs_admin_override,
+      role: _gate.role,
+    });
+    if (cogsBlock) return cogsBlock;
+
     const status = body.status === 'draft' ? 'draft' : 'posted';
     const balanced = linesAreBalanced(lines);
     if (status === 'posted' && !balanced.ok) {
@@ -219,7 +266,11 @@ async function journalsPost(request: NextRequest) {
         entity_id: body.entity_id || null,
         created_by: _gate.userId || privyUserId || body.created_by || null,
         posted_at: status === 'posted' ? new Date().toISOString() : null,
-        metadata: body.metadata || {},
+        metadata: {
+          ...(body.metadata && typeof body.metadata === 'object' ? body.metadata : {}),
+          ...(body.cogs_reason ? { cogs_reason: String(body.cogs_reason).slice(0, 500) } : {}),
+          ...(body.cogs_admin_override === true ? { cogs_admin_override: true } : {}),
+        },
       })
       .select('*')
       .single();
@@ -441,8 +492,17 @@ export async function PATCH(request: NextRequest) {
       }
       const { data: lines } = await supabase
         .from('journal_lines')
-        .select('debit, credit')
+        .select('account_id, debit, credit')
         .eq('journal_entry_id', id);
+      const draftMeta = (existing.metadata || {}) as Record<string, unknown>;
+      const cogsBlockPost = await manualCogsGuard({
+        companyId,
+        lines: lines || [],
+        reason: body.cogs_reason ?? draftMeta.cogs_reason,
+        adminOverride: body.cogs_admin_override ?? draftMeta.cogs_admin_override,
+        role: _gate.role,
+      });
+      if (cogsBlockPost) return cogsBlockPost;
       const balanced = linesAreBalanced(lines || []);
       if (!balanced.ok) {
         return NextResponse.json(
@@ -646,6 +706,16 @@ export async function PATCH(request: NextRequest) {
       }
 
       const lines = Array.isArray(body.lines) ? body.lines : null;
+      if (lines) {
+        const cogsBlockDraft = await manualCogsGuard({
+          companyId,
+          lines,
+          reason: body.cogs_reason,
+          adminOverride: body.cogs_admin_override,
+          role: _gate.role,
+        });
+        if (cogsBlockDraft) return cogsBlockDraft;
+      }
       const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
       if (body.memo !== undefined) patch.memo = body.memo;
       if (body.entry_date !== undefined) patch.entry_date = body.entry_date;
@@ -738,6 +808,14 @@ export async function PATCH(request: NextRequest) {
       if (newLines.length < 2) {
         return NextResponse.json({ error: 'New lines required for correction' }, { status: 400 });
       }
+      const cogsBlockCorrect = await manualCogsGuard({
+        companyId,
+        lines: newLines,
+        reason: body.cogs_reason,
+        adminOverride: body.cogs_admin_override,
+        role: _gate.role,
+      });
+      if (cogsBlockCorrect) return cogsBlockCorrect;
       const balancedNew = linesAreBalanced(newLines);
       if (!balancedNew.ok) {
         return NextResponse.json(

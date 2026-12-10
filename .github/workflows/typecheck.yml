@@ -304,6 +304,7 @@ jobs:
           npx --yes tsx lib/accounting/vat201.test.ts
           npx --yes tsx lib/accounting/vat-capture.test.ts
           npx --yes tsx lib/accounting/po-vat-already-claimed.test.ts
+          npx --yes tsx lib/accounting/purchase-to-pay.test.ts
           npx --yes tsx lib/procurement/po-vat.test.ts
           npx --yes tsx lib/accounting/one-sale-one-recognition.test.ts
       - name: Shared stock poster + PO goods receipt tests

@@ -550,6 +550,12 @@ export const MODULE_NAV: readonly ModuleNav[] = [
         section: 'Trade',
       },
       { name: 'AP', href: '/dashboard/accounting/accounts-payable', desc: 'Bills', section: 'Trade' },
+      {
+        name: 'Supplier accounts',
+        href: '/dashboard/accounting/supplier-accounts',
+        desc: 'Statements, deposits and aged payables',
+        section: 'Trade',
+      },
       { name: 'Payments', href: '/dashboard/accounting/payments', section: 'Trade' },
       {
         name: 'Debit orders',

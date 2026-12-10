@@ -50,6 +50,27 @@ import {
 import { journalIsReversed } from '@/lib/accounting/journal-status';
 import { fetchAllChartOfAccounts } from '@/lib/accounting/fetch-chart-accounts';
 
+/**
+ * Journals to cost of sales need a written reason (server returns COGS_REASON_REQUIRED).
+ * Ask once and resend with cogs_reason; anything else passes straight through.
+ */
+async function journalFetch(init: RequestInit): Promise<Response> {
+  const res = await fetch('/api/accounting/journals', init);
+  if (res.status !== 422) return res;
+  const data = (await res.clone().json().catch(() => ({}))) as { code?: string; error?: string };
+  if (data.code !== 'COGS_REASON_REQUIRED' || typeof window === 'undefined') return res;
+  const reason = window.prompt(
+    (data.error || 'Cost of sales needs a reason.') + '\n\nReason for posting to cost of sales (at least 10 characters):'
+  );
+  if (!reason || reason.trim().length < 10) return res;
+  const body = JSON.parse(String(init.body || '{}')) as Record<string, unknown>;
+  return fetch('/api/accounting/journals', {
+    ...init,
+    body: JSON.stringify({ ...body, cogs_reason: reason.trim() }),
+  });
+}
+
+
 type LineForm = {
   account_id: string;
   debit: string;
@@ -539,7 +560,7 @@ function Inner() {
           continue;
         }
         try {
-          const res = await fetch('/api/accounting/journals', {
+          const res = await journalFetch({
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -608,7 +629,7 @@ function Inner() {
     setSaving(true);
     try {
       if (editMode.type === 'edit_draft' && editMode.id) {
-        const res = await fetch('/api/accounting/journals', {
+        const res = await journalFetch({
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -624,7 +645,7 @@ function Inner() {
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Failed');
         if (postNow) {
-          const postRes = await fetch('/api/accounting/journals', {
+          const postRes = await journalFetch({
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -641,7 +662,7 @@ function Inner() {
           toast.success('Draft updated — accounts and amounts saved');
         }
       } else if (editMode.type === 'edit_posted' && editMode.id) {
-        const res = await fetch('/api/accounting/journals', {
+        const res = await journalFetch({
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -662,7 +683,7 @@ function Inner() {
           } posted with the new accounts`
         );
       } else {
-        const res = await fetch('/api/accounting/journals', {
+        const res = await journalFetch({
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -701,7 +722,7 @@ function Inner() {
     };
     if (!window.confirm(labels[act])) return;
     try {
-      const res = await fetch('/api/accounting/journals', {
+      const res = await journalFetch({
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ companyId, privyUserId, id, action: act }),
