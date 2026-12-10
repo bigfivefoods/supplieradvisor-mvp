@@ -9,6 +9,7 @@ import type {
   Inserted,
   PaymentEntry,
   Row,
+  StockPort,
   SyncPorts,
   SyncStore,
 } from './ports';
@@ -47,7 +48,43 @@ export class FakeDb {
   }
 }
 
-export function createFakePorts(db: FakeDb, nowMs: number): SyncPorts {
+/**
+ * In-memory bfg_post_stock: the rules that matter here. Idempotency key replays; on-hand never below zero
+ * (BFG_NEGATIVE_STOCK); issue lowers on-hand, return raises it.
+ */
+export class FakeStock {
+  warehouse: number | null = 1;
+  levels = new Map<number, { onHand: number }>();
+  keys = new Set<string>();
+  moves: Array<{ key: string; productId: number; action: string; qty: number }> = [];
+  setOnHand(productId: number, qty: number) {
+    this.levels.set(productId, { onHand: qty });
+  }
+  level(productId: number) {
+    return this.levels.get(productId) ?? { onHand: 0 };
+  }
+  port(): StockPort {
+    return {
+      defaultWarehouseId: async () => this.warehouse,
+      post: async (p) => {
+        if (this.keys.has(p.idempotencyKey)) return { ok: true, replay: true };
+        const lv = this.levels.get(p.productId) ?? { onHand: 0 };
+        if (p.action === 'issue') {
+          if (lv.onHand < p.quantity) return { ok: false, code: 'BFG_NEGATIVE_STOCK', message: 'Insufficient stock' };
+          lv.onHand -= p.quantity;
+        } else {
+          lv.onHand += p.quantity;
+        }
+        this.levels.set(p.productId, lv);
+        this.keys.add(p.idempotencyKey);
+        this.moves.push({ key: p.idempotencyKey, productId: p.productId, action: p.action, qty: p.quantity });
+        return { ok: true, replay: false };
+      },
+    };
+  }
+}
+
+export function createFakePorts(db: FakeDb, nowMs: number, stock?: FakeStock): SyncPorts {
   const hit = (name: string) => {
     db.calls.push(name);
     if (db.failOn === name) throw new Error('boom');
@@ -232,6 +269,7 @@ export function createFakePorts(db: FakeDb, nowMs: number): SyncPorts {
   return {
     store,
     books,
+    ...(stock ? { stock: stock.port() } : {}),
     async alert(a) {
       db.alerts.push(a);
     },

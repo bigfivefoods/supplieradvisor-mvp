@@ -104,6 +104,26 @@ export interface BooksPort {
   reopenFinanceTwin?(p: { profileId: number; financeInvoiceId: number; recognisedBy: string }): Promise<void>;
 }
 
+/** Web-order stock posts (bfg_post_stock): issue when goods leave, return on cancel. Optional so the unit tests that do not need stock can omit it. */
+export type StockPostAction = 'issue' | 'return';
+export type StockPostResult = { ok: true; replay: boolean } | { ok: false; code: string; message: string };
+export interface StockPort {
+  defaultWarehouseId(profileId: number): Promise<number | null>;
+  post(p: {
+    profileId: number;
+    productId: number;
+    warehouseId: number;
+    action: StockPostAction;
+    quantity: number;
+    idempotencyKey: string;
+    reference: string;
+    referenceType: string;
+    referenceId: string;
+    notes: string;
+    createdBy: string;
+  }): Promise<StockPostResult>;
+}
+
 export type AlertInput = {
   code: string;
   title: string;
@@ -114,6 +134,8 @@ export type AlertInput = {
 export interface SyncPorts {
   store: SyncStore;
   books: BooksPort;
+  /** Web-order stock issue (dispatch) and return (cancel). When absent, stock is not touched. */
+  stock?: StockPort;
   /** Admin alert (never sent to customers). Soft-fails. */
   alert(a: AlertInput): Promise<void>;
   docNumber(prefix: string): string;

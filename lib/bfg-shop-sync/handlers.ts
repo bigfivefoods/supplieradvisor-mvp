@@ -35,6 +35,7 @@ import {
   totalsInvariantFailures,
 } from './money';
 import type { Row, SyncPorts } from './ports';
+import { applyShopOrderStock, type StockEvent, type StockOutcome } from './shop-order-stock';
 import type {
   Envelope,
   OrderCancelled,
@@ -127,6 +128,37 @@ async function alertSoft(ctx: HandlerCtx, code: string, title: string, reference
     });
   } catch {
     /* alerts never fail the request */
+  }
+}
+
+/** Post the stock for one web-order event. Never throws: a refused stock post is alerted and retried on the next event. */
+async function stockForOrder(
+  ctx: HandlerCtx,
+  order: Row,
+  reference: string,
+  event: StockEvent,
+  previous: { orderStatus: string; storedStatusVersion: unknown }
+): Promise<StockOutcome> {
+  const stock = ctx.ports.stock;
+  if (!stock) return { posted: 0, failures: [] };
+  try {
+    const out = await applyShopOrderStock(
+      { stock, profileId: ctx.profileId, reference, order, nowIso: nowIso(ctx), actor: SYNC_ACTOR },
+      event,
+      previous
+    );
+    if (out.failures.length) {
+      await alertSoft(
+        ctx,
+        'stock_not_posted',
+        `stock not posted (${out.failures.map((f) => f.code).join(', ')}): capture a stock receipt or count, then the next status update retries`,
+        reference
+      );
+    }
+    return out;
+  } catch {
+    await alertSoft(ctx, 'stock_not_posted', 'stock not posted (unexpected error)', reference);
+    return { posted: 0, failures: [{ line: -1, code: 'internal_error', message: 'stock post failed' }] };
   }
 }
 
@@ -742,10 +774,10 @@ export async function handleOrderCancelled(
   });
   let ord = order;
   if (ord && String(ord.status) !== 'cancelled') {
-    ord = await store.updateOrder(pid, num(ord.id), {
-      status: 'cancelled',
-      updated_at: nowIso(ctx),
-    });
+    const stockOut = await stockForOrder(ctx, ord, d.reference, { kind: 'cancelled' }, { orderStatus: String(ord.status || ''), storedStatusVersion: asMeta(ord.metadata).shop_status_state_version });
+    const patch: Row = { status: 'cancelled', updated_at: nowIso(ctx) };
+    if (stockOut.meta) patch.metadata = { ...asMeta(ord.metadata), stock: stockOut.meta };
+    ord = await store.updateOrder(pid, num(ord.id), patch);
   }
   return { result: 'voided', sa: invoiceSa(voided, ord) };
 }
@@ -807,6 +839,8 @@ export async function handleOrderStatus(ctx: HandlerCtx, d: OrderStatus): Promis
   if (d.fulfilment_status === 'delivered' || d.fulfilment_status === 'completed') {
     nextMeta.delivered_at = d.delivered_at || ctx.envelope.state_version;
   }
+  const stockOut = await stockForOrder(ctx, order, d.reference, { kind: 'status', fulfilment: d.fulfilment_status }, { orderStatus: current, storedStatusVersion: meta.shop_status_state_version });
+  if (stockOut.meta) nextMeta.stock = stockOut.meta;
   const metaChanged = JSON.stringify(nextMeta) !== JSON.stringify(meta);
   if (Object.keys(patch).length === 0 && !metaChanged) {
     return { result: 'noop', sa, stateVersionStored: ctx.envelope.state_version };
