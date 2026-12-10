@@ -656,6 +656,7 @@ export async function handleOrderPaid(ctx: HandlerCtx, d: OrderPaid): Promise<Ha
     paidAt: d.paid_at,
     bankAccountId,
     createdBy: SYNC_ACTOR,
+    paymentMethod: d.method === 'paystack' ? 'paystack' : 'eft',
   });
   if (!settled.ok) {
     throw new SyncError('internal_error', 'Could not settle the payment to the bank account.');

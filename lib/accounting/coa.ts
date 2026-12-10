@@ -16,6 +16,7 @@ export const DEFAULT_CHART_OF_ACCOUNTS: CoaSeed[] = [
   { code: '1000', name: 'Assets', account_type: 'asset', is_header: true, normal_balance: 'debit' },
   { code: '1100', name: 'Current assets', account_type: 'asset', subtype: 'current', is_header: true, normal_balance: 'debit' },
   { code: '1110', name: 'Bank — operating', account_type: 'asset', subtype: 'bank', normal_balance: 'debit', description: 'Primary operating bank account' },
+  { code: '1115', name: 'Paystack clearing', account_type: 'asset', subtype: 'current', normal_balance: 'debit', description: 'Customer receipts paid by Paystack, not yet paid out to the bank. Cleared by the PSTK_ payout on the bank statement, net of the Paystack fee (6900).' },
   { code: '1120', name: 'Petty cash', account_type: 'asset', subtype: 'cash', normal_balance: 'debit' },
   { code: '1130', name: 'Accounts receivable', account_type: 'asset', subtype: 'receivable', normal_balance: 'debit' },
   { code: '1135', name: 'Allowance for expected credit losses', account_type: 'asset', subtype: 'contra_asset', normal_balance: 'credit', description: 'IFRS 9 ECL contra to current trade receivables. Presentation nets against Trade and other receivables (IAS 1). Posted from Finance → ECL to 1135 / 6820.' },

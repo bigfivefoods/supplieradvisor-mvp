@@ -16,6 +16,7 @@ import {
   resolveCoaAccountIdByCode,
 } from '@/lib/accounting/post-journal';
 import { bankInflowCreditTarget } from '@/lib/accounting/contract-liability';
+import { settlePaystackPayoutFromBankLine } from '@/lib/accounting/paystack-clearing-server';
 import { buildBankAllocationLines, defaultVatAccountCode } from '@/lib/accounting/vat-capture';
 import {
   isMemberArAccountCode,
@@ -870,6 +871,15 @@ export async function allocateBankTransaction(params: AllocateParams): Promise<
   }
 
   if (amount > 0) {
+    // Paystack payout on the FNB statement: move the receipt from Paystack clearing (1115) to 1110, net of the fee.
+    const payout = await settlePaystackPayoutFromBankLine({
+      profileId: params.profileId,
+      txn,
+      bankGlId,
+      amount,
+      privyUserId: params.privyUserId,
+    });
+    if (payout) return payout;
     const { data: glAcct } = await supabase
       .from('chart_of_accounts')
       .select('id, code, account_type, subtype')
