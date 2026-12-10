@@ -272,10 +272,10 @@ export async function applyShopOrderStock(
     if (!state && isCoveredByAdjustment({ orderStatus: previous.orderStatus, storedStatusVersion: previous.storedStatusVersion, coveredBeforeIso: c.coveredBeforeIso })) {
       return { ...none, meta: { state: 'covered', at: c.nowIso, error: null } };
     }
-    // An order SupplierAdvisor® already shows as delivered (or later) that carries no stock marker was settled
+    // An order SupplierAdvisor® already shows as delivered (or later) that carries no stock marker at all (a 'pending' marker still retries)
     // outside this sync (for example closed by hand, covered by the 10 Dec count). A repeated delivered event
     // must not issue its stock now. Mark it covered so later events agree. No movement is posted.
-    if (!state && DELIVERED_OR_LATER_ORDER_STATUS.has(String(previous.orderStatus || ''))) {
+    if (!prev && DELIVERED_OR_LATER_ORDER_STATUS.has(String(previous.orderStatus || ''))) {
       return { ...none, meta: { state: 'covered', at: c.nowIso, error: null } };
     }
     const wh = await c.stock.defaultWarehouseId(c.profileId);
