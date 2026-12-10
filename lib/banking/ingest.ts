@@ -2,6 +2,7 @@ import { createHash } from 'crypto';
 import { getSupabaseServer } from '@/lib/supabase/server-client';
 import { round2 } from '@/lib/accounting/server';
 import type { CanonicalTxn, IngestResult, BankProviderId } from './types';
+import { balanceKey, dropBalanceDuplicates } from './dedupe';
 
 export function providerTxnId(provider: BankProviderId | string, parts: unknown[]): string {
   const h = createHash('sha256');
@@ -115,9 +116,27 @@ export async function ingestCanonicalTxns(params: IngestParams): Promise<IngestR
     }
   }
 
-  const toInsert = txns.filter(
-    (t) => !existing.has(t.provider_txn_id)
-  );
+  const byId = txns.filter((t) => !existing.has(t.provider_txn_id));
+
+  // Second guard: the same statement line re-delivered with a changed narrative
+  // gets a new provider id, but keeps its date, amount and running balance.
+  const existingKeys = new Set<string>();
+  const dates = byId.map((t) => String(t.booked_at).slice(0, 10)).filter(Boolean).sort();
+  if (dates.length && byId.some((t) => t.balance_after != null)) {
+    const { data: sameDays } = await supabase
+      .from('bank_transactions')
+      .select('txn_date, amount, balance_after')
+      .eq('profile_id', companyId)
+      .eq('bank_account_id', bankAccountId)
+      .neq('allocation_status', 'excluded')
+      .gte('txn_date', dates[0])
+      .lte('txn_date', dates[dates.length - 1]);
+    for (const r of sameDays || []) {
+      const k = balanceKey(String(r.txn_date), Number(r.amount), r.balance_after == null ? null : Number(r.balance_after));
+      if (k) existingKeys.add(k);
+    }
+  }
+  const toInsert = dropBalanceDuplicates(byId, existingKeys).keep;
   result.duplicates = txns.length - toInsert.length;
 
   if (dryRun || !toInsert.length) {
