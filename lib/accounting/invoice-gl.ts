@@ -300,6 +300,11 @@ export async function recognizeInvoiceIfNeeded(opts: {
       journalId: keep > 0 ? keep : undefined,
     };
   }
+  // The sale is already recognised by another live journal (for example a correction that recognised the shop tax
+  // invoice). Do not recognise it again. Settlement is not affected.
+  if (meta.recognition_elsewhere_journal) {
+    return { ok: true, skipped: true };
+  }
   if (meta.recognition_journal_id) {
     const dep = await applyArDepositsIfNeeded({
       profileId: opts.profileId,

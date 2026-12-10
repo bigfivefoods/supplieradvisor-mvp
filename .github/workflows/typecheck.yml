@@ -302,6 +302,7 @@ jobs:
           npx --yes tsx lib/accounting/account-totals.test.ts
           npx --yes tsx lib/accounting/management-pack.test.ts
           npx --yes tsx lib/accounting/vat201.test.ts
+          npx --yes tsx lib/accounting/one-sale-one-recognition.test.ts
       - name: Shared stock poster + PO goods receipt tests
         run: |
           set -euo pipefail
@@ -340,6 +341,10 @@ jobs:
         env:
           BFG_STOCK_MIGRATION_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/stockposter
         run: npx --yes tsx lib/inventory/bfg-stock-migration.test.ts
+      - name: No-double-reversal guard on a throwaway Postgres
+        env:
+          NO_DOUBLE_REVERSAL_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/stockposter
+        run: npx --yes tsx lib/accounting/no-double-reversal-migration.test.ts
 
   trade-portal-db:
     name: trade portal Postgres

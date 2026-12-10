@@ -484,6 +484,54 @@ export async function handleOrderPlaced(ctx: HandlerCtx, d: OrderPlaced): Promis
   };
 }
 
+/**
+ * Payment arrived for a SupplierAdvisor® invoice copy that the shop's expiry (expired_unpaid) had voided.
+ * Reinstate the same copy (number kept) and put the sale back on the books, unless the sale is already recognised
+ * by a live journal (a correction, or the portal ledger), in which case the copy is reopened without a new recognition.
+ */
+async function reinstateExpiredVoid(
+  ctx: HandlerCtx,
+  invoice: Row,
+  order: Row | null,
+  reference: string
+): Promise<Row> {
+  const { store, books } = ctx.ports;
+  const pid = ctx.profileId;
+  const meta = asMeta(invoice.metadata);
+  const alreadyInBooks = books.liveRecognitionForShopOrder
+    ? await books.liveRecognitionForShopOrder({ profileId: pid, shopOrderRef: reference })
+    : null;
+  const reopened = await store.updateInvoice(pid, num(invoice.id), {
+    status: 'sent',
+    metadata: {
+      ...meta,
+      reinstated_at: nowIso(ctx),
+      reinstated_reason: 'payment_after_expired_unpaid',
+      ...(alreadyInBooks ? { recognition_skipped_already_in_books: alreadyInBooks } : {}),
+    },
+    updated_at: nowIso(ctx),
+  });
+  if (order && String(order.status) === 'cancelled') {
+    await store.updateOrder(pid, num(order.id), { status: 'invoiced', updated_at: nowIso(ctx) });
+  }
+  if (!alreadyInBooks) {
+    const synced = await books.syncInvoice({ profileId: pid, invoice: reopened, createdBy: SYNC_ACTOR });
+    if (!synced.ok) throw new SyncError('internal_error', 'Could not put the reinstated invoice back on the books.');
+  } else {
+    const finId = num(meta.finance_invoice_id);
+    if (finId && books.reopenFinanceTwin) await books.reopenFinanceTwin({ profileId: pid, financeInvoiceId: finId, recognisedBy: alreadyInBooks });
+  }
+  await alertSoft(
+    ctx,
+    alreadyInBooks ? 'expired_void_reopened_books_exist' : 'expired_void_reinstated',
+    alreadyInBooks
+      ? `payment received after an expiry void; invoice copy reopened, sale already in the books as ${alreadyInBooks}`
+      : 'payment received after an expiry void; invoice copy reinstated and recognised',
+    reference
+  );
+  return reopened;
+}
+
 // ──────────────────────────────── order.paid ───────────────────────────────
 
 async function resolveBankAccount(ctx: HandlerCtx): Promise<number> {
@@ -497,12 +545,26 @@ export async function handleOrderPaid(ctx: HandlerCtx, d: OrderPaid): Promise<Ha
   const { store, books } = ctx.ports;
   const pid = ctx.profileId;
   const dry = ctx.envelope.dry_run;
-  const { invoice, order } = await requireInvoice(ctx, d.reference);
-  const status = String(invoice.status || '');
+  const found = await requireInvoice(ctx, d.reference);
+  let invoice = found.invoice;
+  const order = found.order;
+  let status = String(invoice.status || '');
 
   if (status === 'void') {
-    await alertSoft(ctx, 'payment_against_void', 'payment received for a voided invoice', d.reference);
-    throw new SyncError('payment_against_void', 'Payment for a voided invoice. It is not reopened.');
+    const voidReason = String(asMeta(invoice.metadata).shop_void_reason || '');
+    if (voidReason === 'expired_unpaid') {
+      // The shop's 24-hour expiry voided the SupplierAdvisor® copy, but the order was later invoiced and paid
+      // (Ranmore / Feed More, INV-2026-0007 and INV-2026-0008). Reinstate the copy so the payment settles AR.
+      if (!dry) {
+        invoice = await reinstateExpiredVoid(ctx, invoice, order, d.reference);
+        status = String(invoice.status || '');
+      } else {
+        status = 'sent'; // dry run: report what the reinstated copy would accept
+      }
+    } else {
+      await alertSoft(ctx, 'payment_against_void', 'payment received for a voided invoice', d.reference);
+      throw new SyncError('payment_against_void', 'Payment for a voided invoice. It is not reopened.');
+    }
   }
 
   const existingPayment = await store.paymentByReference(pid, num(invoice.id), d.payment_reference);
