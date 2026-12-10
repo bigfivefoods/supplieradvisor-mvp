@@ -1,5 +1,9 @@
 # Input VAT catch-up, Big Five Foods™ (company 102), 10 Dec 2026
 
+> **Applied 10 Dec 2026 with Craig's approval, as JE-01396 to JE-01403** (other suppliers R5,249.86 and the co-packer R65,052.63, each journal dated in its own VAT period). 1150 is now R132,524.61 and the FY net VAT payable is R10,780.49.
+>
+> **Correction:** this note says fuel is zero-rated. That is wrong. Petrol and diesel are standard-rated in South Africa, so fuel VAT is claimable with a valid tax invoice and business use. The fuel lines left out of the catch-up (about R989 of VAT) can be added once the slips are confirmed. See `2026-12-10-fuel-vat-reversal.md`.
+
 **Status: dry run only. Nothing has been applied.** Applying it needs Dr Craig Muller's explicit approval.
 
 - Files: `2026-12-10-input-vat-catch-up.dry-run.sql` (ends in ROLLBACK) and `.apply.sql` (ends in COMMIT).
