@@ -195,6 +195,8 @@ export async function POST(request: NextRequest) {
         counterparty: body.counterparty || null,
         markReconciled: body.mark_reconciled !== false,
         taxCode: body.tax_code ? String(body.tax_code) : null,
+        confirmNotInvoiced: body.confirm_not_invoiced === true,
+        allowDirectCogs: body.allow_direct_cogs === true,
       });
 
       if (!result.ok) {
@@ -366,6 +368,8 @@ export async function POST(request: NextRequest) {
       counterparty: body.counterparty || null,
       markReconciled: body.mark_reconciled !== false,
       taxCode: body.tax_code ? String(body.tax_code) : null,
+      confirmNotInvoiced: body.confirm_not_invoiced === true,
+      allowDirectCogs: body.allow_direct_cogs === true,
     });
 
     if (!result.ok) {

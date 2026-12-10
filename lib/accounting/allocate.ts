@@ -1,5 +1,12 @@
 import { getSupabaseServer } from '@/lib/supabase/server-client';
+import {
+  directCogsAllocationBlocked,
+  findExistingSettlementForReceipt,
+  invoiceRefsInText,
+  type SettlementCandidate,
+} from '@/lib/accounting/one-sale-one-recognition';
 import { invalidateLearnedPatterns } from '@/lib/banking/learning';
+import { ALLOWED_PROFILE_ID as BFG_SHOP_PROFILE_ID } from '@/lib/bfg-shop-sync/config';
 import { round2 } from '@/lib/accounting/server';
 import { isPeriodLocked } from '@/lib/accounting/period-lock';
 import {
@@ -326,6 +333,267 @@ async function matchBankOutflowToSupplierAccount(opts: {
   };
 }
 
+
+const SETTLEMENT_SOURCES = ['invoice_settlement', 'bfg_shop_payment'];
+
+function shiftDate(date: string, days: number): string {
+  const t = Date.parse(String(date).slice(0, 10) + 'T00:00:00Z');
+  if (!Number.isFinite(t)) return String(date).slice(0, 10);
+  return new Date(t + days * 86_400_000).toISOString().slice(0, 10);
+}
+
+/**
+ * Finance number <-> shop tax-invoice number aliases for shop sales, via the
+ * sync link (shop_sa_links) and the shop order reference. Best effort: any
+ * missing table or column just yields fewer aliases.
+ */
+async function invoiceNumberAliases(opts: {
+  financeNumbers: string[];
+  shopNumbers: string[];
+}): Promise<Map<string, Set<string>>> {
+  const supabase = getSupabaseServer();
+  const out = new Map<string, Set<string>>();
+  const add = (a: string, b: string) => {
+    if (!a || !b) return;
+    if (!out.has(a)) out.set(a, new Set());
+    if (!out.has(b)) out.set(b, new Set());
+    out.get(a)!.add(b);
+    out.get(b)!.add(a);
+  };
+  try {
+    const refByFinance = new Map<string, string>();
+    if (opts.financeNumbers.length) {
+      const { data } = await supabase
+        .from('shop_sa_links')
+        .select('shop_reference, sa_invoice_number')
+        .in('sa_invoice_number', opts.financeNumbers.slice(0, 200));
+      for (const r of data || []) {
+        if (r.shop_reference && r.sa_invoice_number) {
+          refByFinance.set(String(r.sa_invoice_number), String(r.shop_reference));
+        }
+      }
+    }
+    const shopByRef = new Map<string, string[]>();
+    const refByShop = new Map<string, string>();
+    const refs = [...new Set(refByFinance.values())];
+    const { data: orders } = refs.length
+      ? await supabase.from('shop_orders').select('id, reference').in('reference', refs)
+      : { data: [] as Array<{ id: string; reference: string }> };
+    const refByOrder = new Map<string, string>();
+    for (const o of orders || []) refByOrder.set(String(o.id), String(o.reference));
+    const orderIds = [...refByOrder.keys()];
+    const shopQuery = supabase.from('shop_invoices').select('number, order_id, status');
+    const { data: shopRows } =
+      orderIds.length || opts.shopNumbers.length
+        ? orderIds.length
+          ? await shopQuery.in('order_id', orderIds)
+          : await shopQuery.in('number', opts.shopNumbers.slice(0, 200))
+        : { data: [] as Array<{ number: string; order_id: string; status: string }> };
+    for (const s of shopRows || []) {
+      const ref = refByOrder.get(String(s.order_id));
+      if (!ref) continue;
+      shopByRef.set(ref, [...(shopByRef.get(ref) || []), String(s.number)]);
+      refByShop.set(String(s.number), ref);
+    }
+    for (const [fin, ref] of refByFinance) {
+      for (const shop of shopByRef.get(ref) || []) add(fin, shop);
+    }
+  } catch {
+    /* aliases are optional */
+  }
+  return out;
+}
+
+/**
+ * Settlement journals (Dr bank) already in the books near this date, with every
+ * invoice number they settle.
+ */
+async function loadSettlementCandidates(opts: {
+  profileId: number;
+  bankGlId: number;
+  date: string;
+}): Promise<SettlementCandidate[]> {
+  const supabase = getSupabaseServer();
+  const { data: entries } = await supabase
+    .from('journal_entries')
+    .select('id, entry_number, entry_date, source, metadata, status')
+    .eq('profile_id', opts.profileId)
+    .in('source', SETTLEMENT_SOURCES)
+    .gte('entry_date', shiftDate(opts.date, -31))
+    .lte('entry_date', shiftDate(opts.date, 31))
+    .limit(500);
+  const live = (entries || []).filter((e) => {
+    const meta = (e.metadata || {}) as Record<string, unknown>;
+    return String(e.status || 'posted') === 'posted' && !meta.reversed_by_journal_id;
+  });
+  if (!live.length) return [];
+  const ids = live.map((e) => Number(e.id));
+  const [{ data: lines }, { data: linked }] = await Promise.all([
+    supabase
+      .from('journal_lines')
+      .select('journal_entry_id, debit')
+      .in('journal_entry_id', ids)
+      .eq('account_id', opts.bankGlId),
+    supabase
+      .from('bank_transactions')
+      .select('matched_journal_id')
+      .eq('profile_id', opts.profileId)
+      .in('matched_journal_id', ids),
+  ]);
+  const bankDebit = new Map<number, number>();
+  for (const l of lines || []) {
+    const id = Number(l.journal_entry_id);
+    bankDebit.set(id, round2((bankDebit.get(id) || 0) + Number(l.debit || 0)));
+  }
+  const reconciled = new Set((linked || []).map((r) => Number(r.matched_journal_id)));
+
+  const financeIds = live
+    .filter((e) => e.source === 'invoice_settlement')
+    .map((e) => Number(((e.metadata || {}) as Record<string, unknown>).invoice_id))
+    .filter((n) => Number.isFinite(n) && n > 0);
+  const { data: invs } = financeIds.length
+    ? await supabase
+        .from('invoices')
+        .select('id, invoice_number')
+        .eq('profile_id', opts.profileId)
+        .in('id', financeIds)
+    : { data: [] as Array<{ id: number; invoice_number: string }> };
+  const numberById = new Map<number, string>();
+  for (const i of invs || []) numberById.set(Number(i.id), String(i.invoice_number || ''));
+
+  const refsByJournal = new Map<number, string[]>();
+  for (const e of live) {
+    const meta = (e.metadata || {}) as Record<string, unknown>;
+    const n =
+      e.source === 'invoice_settlement'
+        ? numberById.get(Number(meta.invoice_id)) || ''
+        : String(meta.invoice_number || '');
+    refsByJournal.set(Number(e.id), n ? [n] : []);
+  }
+  const all = [...refsByJournal.values()].flat();
+  const aliases = await invoiceNumberAliases({
+    financeNumbers: all.filter((n) => /^INV-\d{8}-/i.test(n)),
+    shopNumbers: all.filter((n) => /^INV-\d{4}-\d+$/i.test(n)),
+  });
+
+  return live
+    .map((e) => {
+      const id = Number(e.id);
+      const own = refsByJournal.get(id) || [];
+      const refs = new Set(own);
+      for (const n of own) for (const a of aliases.get(n) || []) refs.add(a);
+      return {
+        journalId: id,
+        entryNumber: e.entry_number != null ? String(e.entry_number) : null,
+        date: String(e.entry_date || '').slice(0, 10),
+        amount: bankDebit.get(id) || 0,
+        invoiceRefs: [...refs],
+        alreadyReconciled: reconciled.has(id),
+      };
+    })
+    .filter((c) => c.amount > 0);
+}
+
+/**
+ * A receipt the books already hold through a settlement journal is linked to
+ * that journal. Nothing new is posted, so bank and revenue are not counted twice.
+ */
+async function reconcileInflowToExistingSettlement(opts: {
+  profileId: number;
+  txn: Record<string, unknown>;
+  bankGlId: number;
+  amount: number;
+  memo: string;
+  privyUserId?: string | null;
+}): Promise<{ ok: true; journalId: number; entryNumber: string } | null> {
+  const date =
+    (opts.txn.txn_date as string | null) ||
+    (opts.txn.tx_date ? String(opts.txn.tx_date).slice(0, 10) : '') ||
+    new Date().toISOString().slice(0, 10);
+  const candidates = await loadSettlementCandidates({
+    profileId: opts.profileId,
+    bankGlId: opts.bankGlId,
+    date,
+  });
+  const hit = findExistingSettlementForReceipt({
+    memo: opts.memo,
+    amount: opts.amount,
+    date,
+    candidates,
+  });
+  if (!hit) return null;
+  const supabase = getSupabaseServer();
+  const prevMeta =
+    opts.txn.metadata && typeof opts.txn.metadata === 'object'
+      ? (opts.txn.metadata as Record<string, unknown>)
+      : {};
+  const { error } = await supabase
+    .from('bank_transactions')
+    .update({
+      allocation_status: 'allocated',
+      matched_journal_id: hit.journalId,
+      allocated_at: new Date().toISOString(),
+      allocated_by: opts.privyUserId || null,
+      status: 'reconciled',
+      metadata: {
+        ...prevMeta,
+        reconciled_to_existing_settlement: {
+          journal_id: hit.journalId,
+          entry_number: hit.entryNumber,
+          invoice_refs: hit.invoiceRefs,
+        },
+      },
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', opts.txn.id as string | number)
+    .eq('profile_id', opts.profileId);
+  if (error) return null;
+  invalidateLearnedPatterns(opts.profileId);
+  return { ok: true, journalId: hit.journalId, entryNumber: hit.entryNumber || 'SETTLED' };
+}
+
+/** Invoice numbers quoted in a narrative that are issued (not draft or void). */
+async function recognisedRefsQuoted(profileId: number, memo: string): Promise<string[]> {
+  const quoted = invoiceRefsInText(memo);
+  if (!quoted.length) return [];
+  const supabase = getSupabaseServer();
+  const finance = quoted.filter((q) => /^INV-\d{8}-/.test(q));
+  const shop = quoted.filter((q) => /^INV-\d{4}-\d{4}$/.test(q));
+  const found: string[] = [];
+  if (finance.length) {
+    const { data } = await supabase
+      .from('invoices')
+      .select('invoice_number, status')
+      .eq('profile_id', profileId)
+      .eq('direction', 'receivable')
+      .in('invoice_number', finance);
+    for (const r of data || []) {
+      if (!['draft', 'void', 'cancelled', 'canceled'].includes(String(r.status || '').toLowerCase())) {
+        found.push(String(r.invoice_number));
+      }
+    }
+  }
+  if (shop.length && profileId === BFG_SHOP_PROFILE_ID) {
+    const { data } = await supabase.from('shop_invoices').select('number, status').in('number', shop);
+    for (const r of data || []) {
+      if (!['draft', 'void'].includes(String(r.status || '').toLowerCase())) found.push(String(r.number));
+    }
+  }
+  return found;
+}
+
+/** True when this company relieves stock to COGS on each sale. */
+async function usesPerpetualCogs(profileId: number): Promise<boolean> {
+  const supabase = getSupabaseServer();
+  const { data } = await supabase
+    .from('journal_entries')
+    .select('id')
+    .eq('profile_id', profileId)
+    .eq('source', 'invoice_cogs')
+    .limit(1);
+  return Boolean(data && data.length);
+}
+
 export type AllocateParams = {
   profileId: number;
   bankTxnId: number | string;
@@ -338,6 +606,10 @@ export type AllocateParams = {
   /** If true, also mark bank status reconciled */
   markReconciled?: boolean;
   taxCode?: string | null;
+  /** Book a receipt to revenue even though it quotes an issued invoice. */
+  confirmNotInvoiced?: boolean;
+  /** Post a payment straight to a COGS account on a company that relieves COGS per sale. */
+  allowDirectCogs?: boolean;
 };
 
 /**
@@ -427,6 +699,24 @@ export async function allocateBankTransaction(params: AllocateParams): Promise<
       });
       if (memberMatch) return memberMatch;
     } else {
+      const glType = String(glAcct?.account_type || '').toLowerCase();
+      const toRevenue =
+        glType === 'revenue' || glType === 'income' || glType === 'sales' ||
+        (glCode.startsWith('4') && glType !== 'asset');
+      const narrative = [params.memo, txn.description, txn.reference]
+        .filter(Boolean)
+        .join(' ');
+      if (toRevenue) {
+        const settled = await reconcileInflowToExistingSettlement({
+          profileId: params.profileId,
+          txn,
+          bankGlId,
+          amount,
+          memo: narrative,
+          privyUserId: params.privyUserId,
+        });
+        if (settled) return settled;
+      }
       const matched = await allocateInflowToInvoiceIfRecognised({
         profileId: params.profileId,
         bankTxnId: params.bankTxnId,
@@ -436,6 +726,16 @@ export async function allocateBankTransaction(params: AllocateParams): Promise<
         privyUserId: params.privyUserId,
       });
       if (matched) return matched;
+      if (toRevenue && !params.confirmNotInvoiced) {
+        const quoted = await recognisedRefsQuoted(params.profileId, narrative);
+        if (quoted.length) {
+          return {
+            ok: false,
+            error: 'This receipt quotes ' + quoted.join(', ') + ', which is already invoiced. Coding it to sales would count the sale twice (and include VAT). Match it to the invoice or its existing payment instead.',
+            status: 409,
+          };
+        }
+      }
     }
     const target = bankInflowCreditTarget({
       hasIssuedInvoice: false,
@@ -473,6 +773,19 @@ export async function allocateBankTransaction(params: AllocateParams): Promise<
       });
       if (supplierMatch) return supplierMatch;
     } else {
+      if (
+        directCogsAllocationBlocked({
+          accountType: glAcct?.account_type != null ? String(glAcct.account_type) : null,
+          perpetualCogs: await usesPerpetualCogs(params.profileId),
+          override: params.allowDirectCogs,
+        })
+      ) {
+        return {
+          ok: false,
+          error: 'Cost of goods sold is booked from stock on each sale here, so a stock payment coded straight to COGS would count the cost twice. Code supplier and co-packer payments to the supplier\'s payables account (2180-…) or to Inventory 1140.',
+          status: 409,
+        };
+      }
       const billed = await allocateOutflowToBillIfRecognised({
         profileId: params.profileId,
         bankTxnId: params.bankTxnId,
