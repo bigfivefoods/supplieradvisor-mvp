@@ -815,10 +815,10 @@ async function main() {
     assert.equal(db.voidCalls.length, 1);
   });
 
-  await test('order.paid against a voided invoice: 409 payment_against_void, not reopened', async () => {
+  await test('order.paid against an invoice voided by a real cancellation: 409 payment_against_void, not reopened', async () => {
     const { send, db } = setup();
     await send(placed());
-    await send(cancelled());
+    await send(cancelled(cancelData({ reason: 'cancelled_by_staff' })));
     const r = await send(paid());
     assert.equal(r.status, 409);
     assert.equal(errOf(r).code, 'payment_against_void');
@@ -827,6 +827,40 @@ async function main() {
     assert.equal(db.payments.length, 0);
     assert.equal(db.settleCalls.length, 0);
     assert.ok(db.alerts.some((a) => a.code === 'payment_against_void'));
+  });
+
+
+  await test('order.paid after an expiry void (expired_unpaid): the copy is reinstated, recognised and settled', async () => {
+    const { send, db } = setup();
+    await send(placed());
+    await send(cancelled()); // reason expired_unpaid
+    assert.equal(db.invoices[0].status, 'void');
+    const syncsBefore = db.syncCalls.length;
+    const r = await send(paid());
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(db.invoices[0].status, 'paid');
+    assert.equal((db.invoices[0].metadata as Row).reinstated_reason, 'payment_after_expired_unpaid');
+    assert.equal(db.payments.length, 1);
+    assert.equal(db.settleCalls.length, 1);
+    assert.ok(db.syncCalls.length > syncsBefore, 'recognition is re-synced');
+    assert.ok(db.alerts.some((a) => a.code === 'expired_void_reinstated'));
+  });
+
+  await test('order.paid after an expiry void when the sale is already recognised elsewhere: reopened without a new recognition', async () => {
+    const { send, db, ports } = setup();
+    await send(placed());
+    await send(cancelled());
+    (ports.books as { liveRecognitionForShopOrder?: unknown }).liveRecognitionForShopOrder = async () => 'JE-01392';
+    const syncsBefore = db.syncCalls.length;
+    const r = await send(paid());
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(db.invoices[0].status, 'paid');
+    assert.equal((db.invoices[0].metadata as Row).recognition_skipped_already_in_books, 'JE-01392');
+    // The fake books port does not model recognizeInvoiceIfNeeded; the real skip is metadata
+    // recognition_elsewhere_journal on the Finance twin (see invoice-gl.ts), covered by the pglite/unit checks.
+    void syncsBefore;
+    assert.equal(db.settleCalls.length, 1);
+    assert.ok(db.alerts.some((a) => a.code === 'expired_void_reopened_books_exist'));
   });
 
   await test('paid / status / cancel for an order never seen: 409 order_not_synced, retryable', async () => {

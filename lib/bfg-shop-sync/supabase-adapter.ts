@@ -321,6 +321,73 @@ export function createBooksPort(): BooksPort {
       });
       return { ok: r.ok, error: r.error };
     },
+    async liveRecognitionForShopOrder({ profileId, shopOrderRef }) {
+      const sb = getSupabaseServer();
+      const live = (j: Record<string, unknown>) => {
+        const m = (j.metadata || {}) as Record<string, unknown>;
+        return String(j.status || 'posted') === 'posted' && !m.reversed_by_journal_id;
+      };
+      // Shop tax invoices on this order (INV-YYYY-NNNN).
+      const { data: orders } = await sb.from('shop_orders').select('id').eq('reference', shopOrderRef).limit(5);
+      const orderIds = (orders || []).map((o) => String(o.id));
+      const { data: shopInv } = orderIds.length
+        ? await sb.from('shop_invoices').select('id, number').in('order_id', orderIds)
+        : { data: [] as Array<{ id: string; number: string }> };
+      const numbers = (shopInv || []).map((s) => String(s.number || '')).filter(Boolean);
+      const shopInvoiceIds = (shopInv || []).map((s) => String(s.id));
+
+      // 1. Correction journals that recognised a shop tax invoice directly.
+      if (numbers.length) {
+        const { data: corr } = await sb
+          .from('journal_entries')
+          .select('id, entry_number, metadata, status')
+          .eq('profile_id', profileId)
+          .eq('source', 'correction')
+          .in('metadata->>shop_invoice_number', numbers)
+          .limit(50);
+        for (const j of corr || []) {
+          const m = (j.metadata || {}) as Record<string, unknown>;
+          if (live(j) && String(m.direction || '') === 'receivable') return String(j.entry_number || j.id);
+        }
+      }
+      // 2. The portal ledger's own invoice journal for one of those shop invoices, unless it was voided there.
+      if (shopInvoiceIds.length) {
+        const { data: portal } = await sb
+          .from('journal_entries')
+          .select('id, entry_number, source, source_id, metadata, status')
+          .eq('profile_id', profileId)
+          .in('source', ['bfg_shop_invoice', 'bfg_shop_invoice_void'])
+          .in('source_id', shopInvoiceIds)
+          .limit(50);
+        const voided = new Set((portal || []).filter((j) => j.source === 'bfg_shop_invoice_void').map((j) => String(j.source_id)));
+        for (const j of portal || []) {
+          if (j.source === 'bfg_shop_invoice' && live(j) && !voided.has(String(j.source_id))) {
+            return String(j.entry_number || j.id);
+          }
+        }
+      }
+      return null;
+    },
+    async reopenFinanceTwin({ profileId, financeInvoiceId, recognisedBy }) {
+      const sb = getSupabaseServer();
+      const { data: cur } = await sb
+        .from('invoices')
+        .select('metadata')
+        .eq('id', financeInvoiceId)
+        .eq('profile_id', profileId)
+        .maybeSingle();
+      const prev = cur && cur.metadata && typeof cur.metadata === 'object' ? (cur.metadata as Record<string, unknown>) : {};
+      await sb
+        .from('invoices')
+        .update({
+          status: 'sent',
+          metadata: { ...prev, recognition_elsewhere_journal: recognisedBy },
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', financeInvoiceId)
+        .eq('profile_id', profileId)
+        .eq('status', 'void');
+    },
     async settlePayment({ profileId, financeInvoice, paymentId, amount, paidAt, bankAccountId, createdBy }) {
       const { settleInvoicePayment } = await import('@/lib/accounting/invoice-gl');
       const r = await settleInvoicePayment({

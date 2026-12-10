@@ -1,5 +1,6 @@
 import { getSupabaseServer } from '@/lib/supabase/server-client';
 import {
+  decideQuotedShopInvoiceReceipt,
   directCogsAllocationBlocked,
   findExistingSettlementForReceipt,
   invoiceRefsInText,
@@ -552,6 +553,103 @@ async function reconcileInflowToExistingSettlement(opts: {
   return { ok: true, journalId: hit.journalId, entryNumber: hit.entryNumber || 'SETTLED' };
 }
 
+type QuotedShopInvoice = {
+  shopNumber: string;
+  shopStatus: string;
+  exVat: number;
+  vat: number;
+  total: number;
+  issueDate: string;
+  /** SupplierAdvisor® CRM copy linked to the same shop order, if any. */
+  crm: { id: number; invoiceNumber: string; status: string; voidReason: string; financeInvoiceId: number } | null;
+  /** Live journal that already recognises this sale (correction or portal ledger), if any. */
+  liveRecognition: string | null;
+};
+
+/**
+ * Shop tax invoices (INV-YYYY-NNNN) quoted in a receipt, with their SupplierAdvisor® copy and whether the sale is
+ * already recognised elsewhere. Profile 102 only.
+ */
+async function quotedShopInvoices(profileId: number, memo: string): Promise<QuotedShopInvoice[]> {
+  if (profileId !== BFG_SHOP_PROFILE_ID) return [];
+  const shop = invoiceRefsInText(memo).filter((q) => /^INV-\d{4}-\d{4}$/.test(q));
+  if (!shop.length) return [];
+  const supabase = getSupabaseServer();
+  const { data: rows } = await supabase
+    .from('shop_invoices')
+    .select('id, number, status, order_id, subtotal_ex_vat_cents, vat_cents, total_inc_vat_cents, issue_date')
+    .in('number', shop);
+  const out: QuotedShopInvoice[] = [];
+  for (const si of rows || []) {
+    if (['draft', 'void'].includes(String(si.status || '').toLowerCase())) continue;
+    const { data: order } = await supabase.from('shop_orders').select('reference').eq('id', si.order_id).maybeSingle();
+    const ref = order?.reference ? String(order.reference) : '';
+    let crm: QuotedShopInvoice['crm'] = null;
+    if (ref) {
+      const { data: crmRows } = await supabase
+        .from('customer_invoices')
+        .select('id, invoice_number, status, metadata')
+        .eq('profile_id', profileId)
+        .eq('metadata->>shop_order_ref', ref)
+        .order('id', { ascending: true })
+        .limit(5);
+      const list = crmRows || [];
+      const pick = list.find((c) => String(c.status) !== 'void') || list[0];
+      if (pick) {
+        const m = (pick.metadata || {}) as Record<string, unknown>;
+        crm = {
+          id: Number(pick.id),
+          invoiceNumber: String(pick.invoice_number || ''),
+          status: String(pick.status || ''),
+          voidReason: String(m.shop_void_reason || ''),
+          financeInvoiceId: Number(m.finance_invoice_id || 0),
+        };
+      }
+    }
+    let liveRecognition: string | null = null;
+    const { data: corr } = await supabase
+      .from('journal_entries')
+      .select('id, entry_number, metadata, status')
+      .eq('profile_id', profileId)
+      .eq('source', 'correction')
+      .eq('metadata->>shop_invoice_number', String(si.number))
+      .limit(20);
+    for (const j of corr || []) {
+      const m = (j.metadata || {}) as Record<string, unknown>;
+      if (String(j.status || 'posted') === 'posted' && !m.reversed_by_journal_id && String(m.direction || '') === 'receivable') {
+        liveRecognition = String(j.entry_number || j.id);
+      }
+    }
+    if (!liveRecognition) {
+      const { data: portal } = await supabase
+        .from('journal_entries')
+        .select('id, entry_number, source, metadata, status')
+        .eq('profile_id', profileId)
+        .in('source', ['bfg_shop_invoice', 'bfg_shop_invoice_void'])
+        .eq('source_id', String(si.id))
+        .limit(10);
+      const voided = (portal || []).some((j) => j.source === 'bfg_shop_invoice_void');
+      for (const j of portal || []) {
+        const m = (j.metadata || {}) as Record<string, unknown>;
+        if (j.source === 'bfg_shop_invoice' && !voided && String(j.status || 'posted') === 'posted' && !m.reversed_by_journal_id) {
+          liveRecognition = String(j.entry_number || j.id);
+        }
+      }
+    }
+    out.push({
+      shopNumber: String(si.number),
+      shopStatus: String(si.status || ''),
+      exVat: round2(Number(si.subtotal_ex_vat_cents || 0) / 100),
+      vat: round2(Number(si.vat_cents || 0) / 100),
+      total: round2(Number(si.total_inc_vat_cents || 0) / 100),
+      issueDate: String(si.issue_date || '').slice(0, 10),
+      crm,
+      liveRecognition,
+    });
+  }
+  return out;
+}
+
 /** Invoice numbers quoted in a narrative that are issued (not draft or void). */
 async function recognisedRefsQuoted(profileId: number, memo: string): Promise<string[]> {
   const quoted = invoiceRefsInText(memo);
@@ -592,6 +690,97 @@ async function usesPerpetualCogs(profileId: number): Promise<boolean> {
     .eq('source', 'invoice_cogs')
     .limit(1);
   return Boolean(data && data.length);
+}
+
+async function financeControlAccount(profileId: number, financeInvoiceId: number): Promise<number | null> {
+  const supabase = getSupabaseServer();
+  const { data } = await supabase
+    .from('invoices')
+    .select('id, customer_id, metadata')
+    .eq('id', financeInvoiceId)
+    .eq('profile_id', profileId)
+    .maybeSingle();
+  if (!data) return null;
+  const m = (data.metadata || {}) as Record<string, unknown>;
+  const stamped = Number(m.control_account_id || 0);
+  if (stamped > 0) return stamped;
+  const { resolvePartyControlAccountId } = await import('@/lib/accounting/party-gl-accounts');
+  const id = await resolvePartyControlAccountId({
+    profileId,
+    kind: 'ar',
+    partyId: Number(data.customer_id || 0),
+  });
+  return id || null;
+}
+
+/**
+ * Receipt quotes a shop tax invoice whose SupplierAdvisor® copy was voided by the shop's expiry (or is still open).
+ * Reinstate the copy if needed (same number), recognise it if nothing else has, then settle the receipt against its AR
+ * through the existing matchBankToInvoice path (Dr bank, Cr AR). Returns null to fall back to "flag for review".
+ */
+async function reinstateCopyAndSettle(opts: {
+  profileId: number;
+  bankTxnId: number | string;
+  quoted: QuotedShopInvoice;
+  reinstate: boolean;
+  privyUserId?: string | null;
+}): Promise<{ ok: true; journalId: number; entryNumber: string } | null> {
+  const crm = opts.quoted.crm;
+  if (!crm || !crm.financeInvoiceId) return null;
+  const supabase = getSupabaseServer();
+  if (opts.reinstate) {
+    const { data: crmRow } = await supabase
+      .from('customer_invoices')
+      .select('id, metadata')
+      .eq('id', crm.id)
+      .eq('profile_id', opts.profileId)
+      .maybeSingle();
+    const crmMeta = (crmRow?.metadata || {}) as Record<string, unknown>;
+    await supabase
+      .from('customer_invoices')
+      .update({
+        status: 'sent',
+        metadata: { ...crmMeta, reinstated_at: new Date().toISOString(), reinstated_reason: 'bank_receipt_after_expired_unpaid' },
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', crm.id)
+      .eq('profile_id', opts.profileId)
+      .eq('status', 'void');
+    await supabase
+      .from('invoices')
+      .update({ status: 'sent', updated_at: new Date().toISOString() })
+      .eq('id', crm.financeInvoiceId)
+      .eq('profile_id', opts.profileId)
+      .eq('status', 'void');
+  }
+  const { data: fin } = await supabase
+    .from('invoices')
+    .select('*')
+    .eq('id', crm.financeInvoiceId)
+    .eq('profile_id', opts.profileId)
+    .maybeSingle();
+  if (!fin || String(fin.status) === 'void') return null;
+  const { recognizeInvoiceIfNeeded } = await import('@/lib/accounting/invoice-gl');
+  const rec = await recognizeInvoiceIfNeeded({
+    profileId: opts.profileId,
+    invoice: fin as Record<string, unknown>,
+    createdBy: opts.privyUserId || null,
+  });
+  if (!rec.ok) return null;
+  const matched = await matchBankToInvoice({
+    profileId: opts.profileId,
+    bankTxnId: opts.bankTxnId,
+    invoiceId: crm.financeInvoiceId,
+    privyUserId: opts.privyUserId,
+  });
+  if (!matched.ok) return null;
+  const { data: txn } = await supabase
+    .from('bank_transactions')
+    .select('matched_journal_id')
+    .eq('id', opts.bankTxnId)
+    .eq('profile_id', opts.profileId)
+    .maybeSingle();
+  return { ok: true, journalId: Number(txn?.matched_journal_id || 0), entryNumber: 'AR-SETTLE' };
 }
 
 export type AllocateParams = {
@@ -642,6 +831,8 @@ export async function allocateBankTransaction(params: AllocateParams): Promise<
   }
 
   const amount = round2(Number(txn.amount || 0));
+  let settledToAr = false;
+  let settleExistingRecognition: { shopInvoice: string; recognisedBy: string } | null = null;
   if (amount === 0) {
     return { ok: false, error: 'Zero-amount transaction cannot be allocated', status: 400 };
   }
@@ -727,8 +918,49 @@ export async function allocateBankTransaction(params: AllocateParams): Promise<
       });
       if (matched) return matched;
       if (toRevenue && !params.confirmNotInvoiced) {
+        const shopQuoted = await quotedShopInvoices(params.profileId, narrative);
+        if (shopQuoted.length) {
+          const decision = decideQuotedShopInvoiceReceipt({
+            amount,
+            invoices: shopQuoted.map((x) => ({
+              shopNumber: x.shopNumber,
+              total: x.total,
+              crm: x.crm ? { status: x.crm.status, voidReason: x.crm.voidReason, financeInvoiceId: x.crm.financeInvoiceId } : null,
+              liveRecognition: x.liveRecognition,
+            })),
+          });
+          const qi = shopQuoted[0];
+          if (decision.action === 'reinstate_and_settle' || decision.action === 'recognise_copy_and_settle') {
+            const done = await reinstateCopyAndSettle({
+              profileId: params.profileId,
+              bankTxnId: params.bankTxnId,
+              quoted: qi,
+              reinstate: decision.action === 'reinstate_and_settle',
+              privyUserId: params.privyUserId,
+            });
+            if (done) return done;
+          } else if (decision.action === 'settle_against_existing_recognition' && qi.crm?.financeInvoiceId) {
+            const arId = await financeControlAccount(params.profileId, qi.crm.financeInvoiceId);
+            if (arId) {
+              // The receipt's own journal becomes the settlement: Dr bank, Cr AR. No second recognition.
+              params = { ...params, glAccountId: arId };
+              settleExistingRecognition = { shopInvoice: qi.shopNumber, recognisedBy: decision.recognisedBy };
+              settledToAr = true;
+            }
+          }
+          if (!settledToAr) {
+            const why = decision.action === 'review' ? ' (' + decision.reason + ')' : '';
+            return {
+              ok: false,
+              error:
+                'This receipt quotes ' + shopQuoted.map((x) => x.shopNumber).join(', ') +
+                ', a shop tax invoice' + why + '. Coding it to sales would count the sale twice (and include VAT). Review it and match it to the invoice or its receivable.',
+              status: 409,
+            };
+          }
+        }
         const quoted = await recognisedRefsQuoted(params.profileId, narrative);
-        if (quoted.length) {
+        if (quoted.length && !settledToAr) {
           return {
             ok: false,
             error: 'This receipt quotes ' + quoted.join(', ') + ', which is already invoiced. Coding it to sales would count the sale twice (and include VAT). Match it to the invoice or its existing payment instead.',
@@ -745,7 +977,7 @@ export async function allocateBankTransaction(params: AllocateParams): Promise<
         subtype: glAcct?.subtype != null ? String(glAcct.subtype) : null,
       },
     });
-    if (target === 'deposit') {
+    if (target === 'deposit' && !settledToAr) {
       const depositId = await resolveCoaAccountIdByCode(params.profileId, '2140');
       if (depositId) {
         params = { ...params, glAccountId: depositId };
@@ -880,7 +1112,17 @@ export async function allocateBankTransaction(params: AllocateParams): Promise<
     sourceId: String(txn.id),
     currency: txn.currency || 'ZAR',
     createdBy: params.privyUserId || null,
-    metadata: { bank_transaction_id: txn.id, bank_account_id: txn.bank_account_id },
+    metadata: {
+      bank_transaction_id: txn.id,
+      bank_account_id: txn.bank_account_id,
+      ...(settleExistingRecognition
+        ? {
+            settles_shop_invoice: settleExistingRecognition.shopInvoice,
+            recognised_by: settleExistingRecognition.recognisedBy,
+            settlement_of_existing_recognition: true,
+          }
+        : {}),
+    },
     lines: lines.map((l) => ({
       accountId: l.account_id,
       debit: l.debit,

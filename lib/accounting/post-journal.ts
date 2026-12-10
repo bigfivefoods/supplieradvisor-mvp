@@ -338,6 +338,49 @@ function asMeta(raw: unknown): Record<string, unknown> {
   return {};
 }
 
+
+/** True when the database refused a reversal because the journal is already reversed (hint ledger_already_reversed). */
+export function isAlreadyReversedRefusal(error: string | null | undefined): boolean {
+  return /already reversed by|ledger_already_reversed/i.test(String(error || ''));
+}
+
+/** A posted reversal (SupplierAdvisor® 'reversal' or the portal's 'bfg_shop_invoice_void') that already reverses this journal. */
+export async function findExistingReversal(
+  profileId: number,
+  journalId: number
+): Promise<{ id: number; entryNumber: string } | null> {
+  const supabase = getSupabaseServer();
+  const { data: target } = await supabase
+    .from('journal_entries')
+    .select('id, source, source_id')
+    .eq('id', journalId)
+    .eq('profile_id', profileId)
+    .maybeSingle();
+  if (!target) return null;
+  const { data: revs } = await supabase
+    .from('journal_entries')
+    .select('id, entry_number, source, source_id, metadata, status')
+    .eq('profile_id', profileId)
+    .in('source', ['reversal', 'bfg_shop_invoice_void'])
+    .limit(2000);
+  for (const r of revs || []) {
+    if (String(r.status || 'posted') !== 'posted') continue;
+    const m = asMeta(r.metadata);
+    if (r.source === 'reversal') {
+      const t = String(m.reverses_journal_id ?? r.source_id ?? '');
+      if (t === String(journalId)) return { id: Number(r.id), entryNumber: String(r.entry_number || '') };
+    } else if (
+      r.source === 'bfg_shop_invoice_void' &&
+      String(target.source || '') === 'bfg_shop_invoice' &&
+      r.source_id != null &&
+      String(r.source_id) === String(target.source_id)
+    ) {
+      return { id: Number(r.id), entryNumber: String(r.entry_number || '') };
+    }
+  }
+  return null;
+}
+
 /**
  * Reverse a posted journal (keeps history). No-op if already reversed.
  */
@@ -368,6 +411,12 @@ export async function reversePostedJournal(opts: {
       journalId: Number(meta.reversed_by_journal_id),
       entryNumber: '',
     };
+  }
+  // Idempotent even when the original was never stamped (for example the portal posted
+  // bfg_shop_invoice_void, or a stamp failed): any posted reversal that points at this journal counts.
+  const priorReversal = await findExistingReversal(opts.profileId, opts.journalId);
+  if (priorReversal) {
+    return { ok: true, skipped: true, journalId: priorReversal.id, entryNumber: priorReversal.entryNumber };
   }
 
   const { data: oldLines } = await supabase
@@ -408,7 +457,14 @@ export async function reversePostedJournal(opts: {
       counterparty: l.counterparty,
     })),
   });
-  if (!posted.ok) return posted;
+  if (!posted.ok) {
+    // The database guard (trg_no_double_reversal) refuses a second reversal; treat it as already reversed.
+    if (isAlreadyReversedRefusal(posted.error)) {
+      const prior = await findExistingReversal(opts.profileId, opts.journalId);
+      return { ok: true, skipped: true, journalId: prior?.id ?? 0, entryNumber: prior?.entryNumber ?? '' };
+    }
+    return posted;
+  }
 
   const stamped = {
     ...meta,

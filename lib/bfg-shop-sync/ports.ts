@@ -95,6 +95,13 @@ export interface BooksPort {
     bankAccountId: number;
     createdBy: string;
   }): Promise<{ ok: boolean; error?: string }>;
+  /**
+   * Live journal (not reversed) that already recognises this shop order's sale, for example a correction journal
+   * tagged metadata.shop_invoice_number for one of the order's shop tax invoices. Null when none.
+   */
+  liveRecognitionForShopOrder?(p: { profileId: number; shopOrderRef: string }): Promise<string | null>;
+  /** Set a void Finance twin back to 'sent' without posting a recognition (the sale is already in the books). */
+  reopenFinanceTwin?(p: { profileId: number; financeInvoiceId: number; recognisedBy: string }): Promise<void>;
 }
 
 export type AlertInput = {

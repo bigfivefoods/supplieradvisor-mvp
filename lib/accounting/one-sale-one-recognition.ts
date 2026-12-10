@@ -131,3 +131,54 @@ export function directCogsAllocationBlocked(opts: {
   if (opts.override) return false;
   return opts.perpetualCogs && String(opts.accountType || '').toLowerCase() === 'cogs';
 }
+
+export type QuotedShopInvoiceFacts = {
+  shopNumber: string;
+  total: number;
+  /** SupplierAdvisor® copy linked to the shop order. */
+  crm: { status: string; voidReason: string; financeInvoiceId: number } | null;
+  /** Live journal that already recognises the sale elsewhere. */
+  liveRecognition: string | null;
+};
+
+export type QuotedShopInvoiceDecision =
+  | { action: 'reinstate_and_settle' }
+  | { action: 'settle_against_existing_recognition'; recognisedBy: string }
+  | { action: 'recognise_copy_and_settle' }
+  | { action: 'review'; reason: string };
+
+/**
+ * A receipt coded to Sales quotes a shop tax invoice. Decide whether it can settle AR instead:
+ *  - the SupplierAdvisor® copy was voided by the shop's expiry and nothing else recognised the sale -> reinstate, then settle;
+ *  - the sale is already recognised by a live journal (correction or portal) -> the receipt itself becomes the settlement (Cr AR);
+ *  - anything else (real cancellation, amount differs, no copy, several invoices) -> flag for review (409).
+ */
+export function decideQuotedShopInvoiceReceipt(opts: {
+  amount: number;
+  invoices: QuotedShopInvoiceFacts[];
+}): QuotedShopInvoiceDecision {
+  if (opts.invoices.length !== 1) {
+    return { action: 'review', reason: opts.invoices.length ? 'several shop invoices quoted' : 'no shop invoice found' };
+  }
+  const inv = opts.invoices[0];
+  if (Math.abs(round2(opts.amount) - round2(inv.total)) >= 0.005) {
+    return { action: 'review', reason: 'receipt amount differs from the invoice total' };
+  }
+  if (inv.liveRecognition) {
+    return { action: 'settle_against_existing_recognition', recognisedBy: inv.liveRecognition };
+  }
+  if (inv.crm && String(inv.crm.status).toLowerCase() === 'void') {
+    if (inv.crm.voidReason === 'expired_unpaid' && inv.crm.financeInvoiceId > 0) {
+      return { action: 'reinstate_and_settle' };
+    }
+    return { action: 'review', reason: 'SupplierAdvisor® copy voided for ' + (inv.crm.voidReason || 'an unknown reason') };
+  }
+  if (!inv.crm) {
+    return { action: 'review', reason: 'no SupplierAdvisor® invoice copy for this shop order' };
+  }
+  if (['sent', 'overdue', 'partial'].includes(String(inv.crm.status).toLowerCase()) && inv.crm.financeInvoiceId > 0) {
+    // The copy is open but the earlier matcher did not catch it (for example the narrative quotes only the shop number).
+    return { action: 'recognise_copy_and_settle' };
+  }
+  return { action: 'review', reason: 'SupplierAdvisor® copy is ' + inv.crm.status };
+}

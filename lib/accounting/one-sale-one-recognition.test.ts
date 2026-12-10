@@ -10,6 +10,7 @@ import {
   invoiceRefsInText,
   receiptQuotesRecognisedInvoice,
   type SettlementCandidate,
+  decideQuotedShopInvoiceReceipt,
 } from './one-sale-one-recognition';
 
 // Shop numbers in the spellings banks use
@@ -86,5 +87,56 @@ assert.equal(directCogsAllocationBlocked({ accountType: 'cogs', perpetualCogs: t
 assert.equal(directCogsAllocationBlocked({ accountType: 'cogs', perpetualCogs: true, override: true }), false);
 assert.equal(directCogsAllocationBlocked({ accountType: 'expense', perpetualCogs: true }), false);
 assert.equal(directCogsAllocationBlocked({ accountType: 'cogs', perpetualCogs: false }), false);
+
+// Receipt quoting a shop tax invoice whose SupplierAdvisor® copy was voided as expired (Ranmore case)
+assert.deepEqual(
+  decideQuotedShopInvoiceReceipt({
+    amount: 19688,
+    invoices: [{ shopNumber: 'INV-2026-0007', total: 19688, crm: { status: 'void', voidReason: 'expired_unpaid', financeInvoiceId: 40 }, liveRecognition: null }],
+  }),
+  { action: 'reinstate_and_settle' }
+);
+// Already recognised by a correction: the receipt becomes the settlement, no new recognition
+assert.deepEqual(
+  decideQuotedShopInvoiceReceipt({
+    amount: 3082,
+    invoices: [{ shopNumber: 'INV-2026-0008', total: 3082, crm: { status: 'void', voidReason: 'expired_unpaid', financeInvoiceId: 42 }, liveRecognition: 'JE-01394' }],
+  }),
+  { action: 'settle_against_existing_recognition', recognisedBy: 'JE-01394' }
+);
+// Open copy
+assert.deepEqual(
+  decideQuotedShopInvoiceReceipt({
+    amount: 100,
+    invoices: [{ shopNumber: 'INV-2026-0020', total: 100, crm: { status: 'sent', voidReason: '', financeInvoiceId: 60 }, liveRecognition: null }],
+  }),
+  { action: 'recognise_copy_and_settle' }
+);
+// Real cancellation, amount mismatch, no copy, several invoices: review
+assert.equal(
+  decideQuotedShopInvoiceReceipt({
+    amount: 100,
+    invoices: [{ shopNumber: 'INV-2026-0021', total: 100, crm: { status: 'void', voidReason: 'cancelled_by_staff', financeInvoiceId: 61 }, liveRecognition: null }],
+  }).action,
+  'review'
+);
+assert.equal(
+  decideQuotedShopInvoiceReceipt({
+    amount: 90,
+    invoices: [{ shopNumber: 'INV-2026-0007', total: 100, crm: { status: 'void', voidReason: 'expired_unpaid', financeInvoiceId: 40 }, liveRecognition: null }],
+  }).action,
+  'review'
+);
+assert.equal(decideQuotedShopInvoiceReceipt({ amount: 100, invoices: [] }).action, 'review');
+assert.equal(
+  decideQuotedShopInvoiceReceipt({
+    amount: 100,
+    invoices: [
+      { shopNumber: 'INV-2026-0007', total: 100, crm: null, liveRecognition: null },
+      { shopNumber: 'INV-2026-0008', total: 100, crm: null, liveRecognition: null },
+    ],
+  }).action,
+  'review'
+);
 
 console.log('one-sale-one-recognition: ok');

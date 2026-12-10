@@ -16,7 +16,7 @@ import {
 } from '@/lib/auth/api-auth';
 import { auditLog } from '@/lib/audit/log';
 import { isPeriodLocked } from '@/lib/accounting/period-lock';
-import { validatePostableLines } from '@/lib/accounting/post-journal';
+import { validatePostableLines, findExistingReversal, isAlreadyReversedRefusal } from '@/lib/accounting/post-journal';
 import { invalidateLearnedPatterns } from '@/lib/banking/learning';
 import {
   journalIsReversed,
@@ -479,10 +479,13 @@ export async function PATCH(request: NextRequest) {
         existing.metadata && typeof existing.metadata === 'object'
           ? (existing.metadata as Record<string, unknown>)
           : {};
-      if (existingMeta.reversed_by_journal_id) {
+      const priorReversal = existingMeta.reversed_by_journal_id
+        ? { id: Number(existingMeta.reversed_by_journal_id), entryNumber: '' }
+        : await findExistingReversal(companyId, Number(id));
+      if (priorReversal) {
         return NextResponse.json(
           {
-            error: `Already reversed by journal ${existingMeta.reversed_by_journal_id}`,
+            error: `Already reversed by ${priorReversal.entryNumber || `journal ${priorReversal.id}`}`,
             code: 'ALREADY_REVERSED',
           },
           { status: 409 }
@@ -554,6 +557,12 @@ export async function PATCH(request: NextRequest) {
         .single();
 
       if (revErr || !revEntry) {
+        if (isAlreadyReversedRefusal(revErr?.message)) {
+          return NextResponse.json(
+            { error: revErr?.message || 'Already reversed', code: 'ALREADY_REVERSED' },
+            { status: 409 }
+          );
+        }
         return NextResponse.json(
           { error: revErr?.message || 'Failed to create reversal' },
           { status: 400 }
