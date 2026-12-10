@@ -6,7 +6,8 @@
  * SupplierAdvisor® or the leadership portal, book Dr 1140 · Cr AP per goods
  * receipt instead (lib/procurement/po-receipts.ts) and this function skips them.
  *
- * 1) Dr 1140 Inventory · Cr supplier AP (2180-* / 2110) at PO goods cost
+ * 1) Dr 1140 Inventory (ex-VAT) · Dr 1150 VAT input (when the PO carries VAT and
+ *    the supplier is VAT-registered) · Cr supplier AP (2180-* / 2110) for the total
  * 2) Stock is no longer auto-received on accept: goods are received through
  *    a goods receipt (bfg_receive_po), which records the actual qty and lots
  * 3) If the PO covers an already-issued sale, Dr 5100 · Cr 1140 so COGS
@@ -32,6 +33,7 @@ import {
 } from '@/lib/accounting/inventory-cogs';
 import { resolvePartyControlAccountId } from '@/lib/accounting/party-gl-accounts';
 import { capPoCogsAmount } from '@/lib/accounting/ledger-guards';
+import { INPUT_VAT_ACCOUNT_CODE, poVatSplit } from '@/lib/accounting/vat-capture';
 
 export const PO_INVENTORY_SOURCE = 'po_inventory';
 
@@ -199,10 +201,15 @@ export function poInventoryJournalLines(opts: {
   memo?: string;
   counterparty?: string | null;
   purchaseOrderId?: number | null;
+  /** Input VAT on the goods (VAT-registered supplier, PO carries VAT). Dr 1150, AP credited for the total. */
+  vat?: number | null;
+  vatAccountId?: number | null;
 }): JournalLineInput[] {
   const amount = round2(Math.abs(Number(opts.amount) || 0));
+  const vat = round2(Math.max(0, Number(opts.vat) || 0));
+  const withVat = vat > 0 && Boolean(opts.vatAccountId);
   const memo = opts.memo || 'PO inventory';
-  return [
+  const lines: JournalLineInput[] = [
     {
       accountId: opts.inventoryAccountId,
       debit: amount,
@@ -211,15 +218,61 @@ export function poInventoryJournalLines(opts: {
       counterparty: opts.counterparty || null,
       purchaseOrderId: opts.purchaseOrderId || null,
     },
-    {
-      accountId: opts.apAccountId,
-      debit: 0,
-      credit: amount,
-      memo,
+  ];
+  if (withVat) {
+    lines.push({
+      accountId: Number(opts.vatAccountId),
+      debit: vat,
+      credit: 0,
+      memo: `Input VAT · ${memo}`.slice(0, 500),
       counterparty: opts.counterparty || null,
       purchaseOrderId: opts.purchaseOrderId || null,
-    },
-  ];
+    });
+  }
+  lines.push({
+    accountId: opts.apAccountId,
+    debit: 0,
+    credit: withVat ? round2(amount + vat) : amount,
+    memo,
+    counterparty: opts.counterparty || null,
+    purchaseOrderId: opts.purchaseOrderId || null,
+  });
+  return lines;
+}
+
+/**
+ * Input VAT for a PO amount (the whole PO on accept, or a goods receipt's share).
+ * Applies only when the PO carries VAT and the supplier is VAT-registered; otherwise 0.
+ */
+export function poVatForAmount(opts: {
+  amount: number;
+  poGoodsExVat: number;
+  poTaxAmount?: number | string | null;
+  supplierVatNumber?: string | null;
+}): number {
+  const split = poVatSplit({
+    goodsExVat: opts.poGoodsExVat,
+    poTaxAmount: opts.poTaxAmount,
+    supplierVatNumber: opts.supplierVatNumber,
+  });
+  if (!split.vatApplies || split.exVat < 0.005) return 0;
+  const share = Math.min(1, Math.max(0, Number(opts.amount) || 0) / split.exVat);
+  return round2(split.vat * share);
+}
+
+/** Supplier VAT number from the SRM supplier on the PO (null when unknown). */
+export async function poSupplierVatNumber(companyId: number, po: Record<string, unknown>): Promise<string | null> {
+  const srmId = srmSupplierIdFromPo(po);
+  if (!srmId) return null;
+  const supabase = getSupabaseServer();
+  const { data } = await supabase
+    .from('srm_suppliers')
+    .select('vat_number')
+    .eq('id', srmId)
+    .eq('profile_id', companyId)
+    .maybeSingle();
+  const v = data?.vat_number != null ? String(data.vat_number).trim() : '';
+  return v || null;
 }
 
 export type PoAcceptBooksResult = {
@@ -560,6 +613,16 @@ export async function applyPoAcceptBooks(opts: {
       };
     }
     const supplierName = po.supplier_name ? String(po.supplier_name) : null;
+    const vat = poVatForAmount({
+      amount,
+      poGoodsExVat: amount,
+      poTaxAmount: po.tax_amount as number | string | null,
+      supplierVatNumber: await poSupplierVatNumber(opts.companyId, po),
+    });
+    const vatAccountId = vat > 0 ? await resolveCoaAccountIdByCode(opts.companyId, INPUT_VAT_ACCOUNT_CODE) : null;
+    if (vat > 0 && !vatAccountId) {
+      return { ok: false, error: 'COA missing VAT input (1150) — this PO carries VAT. Seed Chart of Accounts.' };
+    }
     const memo = `PO #${opts.poId} inventory${supplierName ? ` · ${supplierName}` : ''}`.slice(
       0,
       500
@@ -580,6 +643,8 @@ export async function applyPoAcceptBooks(opts: {
         po_inventory: true,
         purchase_order_id: opts.poId,
         amount,
+        vat,
+        total_inc_vat: round2(amount + vat),
         supplier_name: supplierName,
       },
       lines: poInventoryJournalLines({
@@ -589,6 +654,8 @@ export async function applyPoAcceptBooks(opts: {
         memo,
         counterparty: supplierName,
         purchaseOrderId: opts.poId,
+        vat,
+        vatAccountId,
       }),
     });
     if (!posted.ok) return { ok: false, error: posted.error };

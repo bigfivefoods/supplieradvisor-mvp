@@ -26,6 +26,7 @@ import {
   Wallet,
 } from 'lucide-react';
 import { usePrivy } from '@privy-io/react-auth';
+import { vatAccountIdFromCoa } from '@/lib/accounting/vat-capture';
 import { toast } from 'sonner';
 import { getSelectedCompanyId } from '@/lib/containers/company';
 import { getCanonicalUserId } from '@/lib/auth/identity';
@@ -906,6 +907,10 @@ function Inner() {
           memo: allocForm.memo || null,
           tax_amount: allocForm.tax_amount ? Number(allocForm.tax_amount) : 0,
           tax_code: allocForm.tax_code || showAllocate.tax_code || undefined,
+          tax_gl_account_id:
+            allocForm.tax_amount && Number(allocForm.tax_amount) > 0
+              ? vatAccountIdFromCoa(coa, Number(showAllocate.amount) > 0)
+              : null,
         }),
       });
       const data = await res.json();
@@ -945,6 +950,8 @@ function Inner() {
           memo: t.description || null,
           tax_amount: p.tax_amount || 0,
           tax_code: p.tax_code || undefined,
+          tax_gl_account_id:
+            p.tax_amount && p.tax_amount > 0 ? vatAccountIdFromCoa(coa, Number(t.amount) > 0) : null,
         }),
       });
       const data = await res.json();

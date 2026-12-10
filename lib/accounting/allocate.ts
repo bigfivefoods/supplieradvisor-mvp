@@ -16,6 +16,7 @@ import {
   resolveCoaAccountIdByCode,
 } from '@/lib/accounting/post-journal';
 import { bankInflowCreditTarget } from '@/lib/accounting/contract-liability';
+import { buildBankAllocationLines, defaultVatAccountCode } from '@/lib/accounting/vat-capture';
 import {
   isMemberArAccountCode,
   isSupplierApAccountCode,
@@ -803,8 +804,9 @@ export type AllocateParams = {
 
 /**
  * Post double-entry journal from a bank transaction allocation:
- *  Income (+amount): Dr Bank, Cr Income (and optional Cr VAT output if tax separate — simplified: tax on expense/income handled separately)
- *  Expense (−amount): Dr Expense, Cr Bank
+ *  Income (+amount): Dr Bank, Cr Income (net), Cr VAT output 2120 when the line carries VAT
+ *  Expense (−amount): Dr Expense (net), Dr VAT input 1150 when the line carries VAT, Cr Bank
+ *  A tax amount without a resolvable VAT account is refused (422), never posted gross.
  *
  * amount is signed: +in, −out
  */
@@ -1043,66 +1045,34 @@ export async function allocateBankTransaction(params: AllocateParams): Promise<
     };
   }
 
-  const abs = Math.abs(amount);
-  const tax = round2(Number(params.taxAmount || 0));
-  const net = tax > 0 && tax < abs ? round2(abs - tax) : abs;
   const isInflow = amount > 0;
-
-  type Line = {
-    account_id: number;
-    debit: number;
-    credit: number;
-    memo?: string;
-    counterparty?: string;
-  };
-  const lines: Line[] = [];
+  // VAT: the bank line's tax amount, unless the caller passed one. It always posts to the
+  // VAT control account (1150 input on payments, 2120 output on receipts), never into the gross.
+  const tax = round2(
+    Number(params.taxAmount != null ? params.taxAmount : txn.tax_amount || 0)
+  );
+  let taxGlAccountId = params.taxGlAccountId ? Number(params.taxGlAccountId) : null;
+  if (tax > 0 && !taxGlAccountId) {
+    taxGlAccountId = await resolveCoaAccountIdByCode(params.profileId, defaultVatAccountCode(isInflow));
+  }
   const memo =
     params.memo ||
     txn.description ||
     `Bank ${isInflow ? 'receipt' : 'payment'} ${txn.reference || ''}`.trim();
   const counterparty = params.counterparty || txn.counterparty_name || null;
-
-  if (isInflow) {
-    // Dr Bank, Cr Income (net), Cr Tax (optional)
-    lines.push({ account_id: bankGlId, debit: abs, credit: 0, memo: memo || undefined });
-    lines.push({
-      account_id: Number(params.glAccountId),
-      debit: 0,
-      credit: net,
-      memo: memo || undefined,
-      counterparty: counterparty || undefined,
-    });
-    if (tax > 0 && params.taxGlAccountId) {
-      lines.push({
-        account_id: Number(params.taxGlAccountId),
-        debit: 0,
-        credit: tax,
-        memo: 'VAT',
-      });
-    } else if (tax > 0) {
-      lines[1].credit = abs;
-    }
-  } else {
-    // Dr Expense (net), Dr Tax (optional), Cr Bank
-    lines.push({
-      account_id: Number(params.glAccountId),
-      debit: net,
-      credit: 0,
-      memo: memo || undefined,
-      counterparty: counterparty || undefined,
-    });
-    if (tax > 0 && params.taxGlAccountId) {
-      lines.push({
-        account_id: Number(params.taxGlAccountId),
-        debit: tax,
-        credit: 0,
-        memo: 'VAT',
-      });
-    } else if (tax > 0) {
-      lines[0].debit = abs;
-    }
-    lines.push({ account_id: bankGlId, debit: 0, credit: abs, memo: memo || undefined });
+  const built = buildBankAllocationLines({
+    amount,
+    taxAmount: tax,
+    bankGlId,
+    glAccountId: Number(params.glAccountId),
+    taxGlAccountId,
+    memo,
+    counterparty,
+  });
+  if (!built.ok) {
+    return { ok: false, error: built.error, status: 422 };
   }
+  const lines = built.lines;
 
   const posted = await postBalancedJournal({
     profileId: params.profileId,
