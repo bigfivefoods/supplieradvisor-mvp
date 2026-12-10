@@ -6,8 +6,10 @@
 import { getSupabaseServer } from '@/lib/supabase/server-client';
 import { missingSchemaColumn } from '@/lib/customers/schema-column';
 import { docNumber } from '@/lib/customers/documents';
+import { postStock } from '@/lib/inventory/post-stock';
 import type {
   BooksPort,
+  StockPort,
   ClaimResult,
   Inserted,
   PaymentEntry,
@@ -404,10 +406,47 @@ export function createBooksPort(): BooksPort {
   };
 }
 
+/** The real StockPort: the default warehouse and bfg_post_stock (the one stock posting path). */
+export function createStockPort(): StockPort {
+  return {
+    async defaultWarehouseId(profileId) {
+      const { data } = await getSupabaseServer()
+        .from('warehouses')
+        .select('id')
+        .eq('profile_id', profileId)
+        .eq('is_default', true)
+        .neq('is_active', false)
+        .order('id', { ascending: true })
+        .limit(1);
+      const id = Number((data as Array<{ id: number }> | null)?.[0]?.id);
+      return Number.isFinite(id) && id > 0 ? id : null;
+    },
+    async post(p) {
+      const base = {
+        profileId: p.profileId,
+        productId: p.productId,
+        warehouseId: p.warehouseId,
+        quantity: p.quantity,
+        idempotencyKey: p.idempotencyKey,
+        reference: p.reference,
+        referenceType: p.referenceType,
+        referenceId: p.referenceId,
+        notes: p.notes,
+        createdBy: p.createdBy,
+      };
+      const res = await postStock(
+        p.action === 'issue' ? { ...base, movementType: 'issue' } : { ...base, movementType: 'return' }
+      );
+      return res.ok ? { ok: true, replay: res.idempotent_replay } : { ok: false, code: res.code, message: res.error };
+    },
+  };
+}
+
 export function createSyncPorts(): SyncPorts {
   return {
     store: createSupabaseStore(),
     books: createBooksPort(),
+    stock: createStockPort(),
     docNumber,
     nowMs: () => Date.now(),
     async alert(a) {
