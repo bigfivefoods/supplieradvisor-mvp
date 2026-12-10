@@ -359,6 +359,23 @@ const stockMeta = (o: Row) => readStockMeta(o.metadata);
     assert.equal(t.stock.reserved(2), 40);
   });
 
+  await test('an order already delivered in SupplierAdvisor® with no stock marker: a repeated delivered event posts no stock', async () => {
+    for (const allocation of ['off', 'on'] as const) {
+      const t = setup({ status: 'delivered', version: AFTER, allocation });
+      await t.status('delivered', '2026-12-11T09:00:00.000Z');
+      await t.status('completed', '2026-12-11T10:00:00.000Z');
+      assert.equal(t.stock.moves.length, 0, `no stock movement (${allocation})`);
+      assert.deepEqual(t.stock.level(2), { onHand: 100 });
+      assert.equal(stockMeta(t.order)?.state, 'covered');
+      assert.equal(t.order.status, 'delivered');
+    }
+  });
+
+  await test('covered rule treats delivered as shipped-or-later', async () => {
+    assert.equal(isCoveredByAdjustment({ orderStatus: 'delivered', storedStatusVersion: BEFORE }), true);
+    assert.equal(isCoveredByAdjustment({ orderStatus: 'delivered', storedStatusVersion: undefined }), true);
+  });
+
   console.log(`${passed} passed`);
 })().catch((e) => {
   console.error(e);

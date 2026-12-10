@@ -53,6 +53,12 @@ export type StockOutcome = {
   shorts?: StockShort[];
 };
 
+/** sales_orders.status values meaning the goods have left (shipped or later). */
+export const SHIPPED_OR_LATER_ORDER_STATUS = new Set(['shipped', 'delivered', 'fulfilled', 'completed']);
+
+/** sales_orders.status values meaning the order is delivered (or later). */
+const DELIVERED_OR_LATER_ORDER_STATUS = new Set(['delivered', 'fulfilled', 'completed']);
+
 const ISSUE_FULFILMENT = new Set(['dispatched', 'out_for_delivery', 'delivered', 'completed']);
 /** Not shipped and not cancelled: the order is confirmed and its stock is allocated. */
 const ALLOCATE_FULFILMENT = new Set(['', 'received', 'confirmed', 'processing', 'dispatching', 'on_hold', 'delayed', 'packed']);
@@ -98,7 +104,8 @@ export function isCoveredByAdjustment(p: {
   storedStatusVersion: unknown;
   coveredBeforeIso?: string;
 }): boolean {
-  if (String(p.orderStatus || '') !== 'shipped') return false;
+  // `delivered` (and the later `fulfilled` / `completed`) is shipped-or-later: the goods have left.
+  if (!SHIPPED_OR_LATER_ORDER_STATUS.has(String(p.orderStatus || ''))) return false;
   const stored = Date.parse(String(p.storedStatusVersion || ''));
   if (!Number.isFinite(stored)) return true;
   return stored <= Date.parse(p.coveredBeforeIso || SHOP_STOCK_COVERED_BEFORE_ISO);
@@ -250,7 +257,7 @@ export async function applyShopOrderStock(
   const allocateNow = event.kind === 'placed' || (event.kind === 'status' && !!allocationPhase(event.fulfilment));
   if (allocateNow) {
     if (settled || !c.stock.allocate) return none;
-    if (String(previous.orderStatus || '') === 'shipped' || String(previous.orderStatus || '') === 'cancelled') return none;
+    if (SHIPPED_OR_LATER_ORDER_STATUS.has(String(previous.orderStatus || '')) || String(previous.orderStatus || '') === 'cancelled') return none;
     const wh = await c.stock.defaultWarehouseId(c.profileId);
     if (!wh) return { posted: 0, failures: [{ line: -1, code: 'no_warehouse', message: 'No default warehouse for this company.' }] };
     const out = await allocateLines(c, wh, lines);
@@ -263,6 +270,12 @@ export async function applyShopOrderStock(
     if (!fulfilmentPhase(event.fulfilment)) return none; // cancelled / unknown status here: nothing
     if (settled) return none;
     if (!state && isCoveredByAdjustment({ orderStatus: previous.orderStatus, storedStatusVersion: previous.storedStatusVersion, coveredBeforeIso: c.coveredBeforeIso })) {
+      return { ...none, meta: { state: 'covered', at: c.nowIso, error: null } };
+    }
+    // An order SupplierAdvisor® already shows as delivered (or later) that carries no stock marker at all (a 'pending' marker still retries)
+    // outside this sync (for example closed by hand, covered by the 10 Dec count). A repeated delivered event
+    // must not issue its stock now. Mark it covered so later events agree. No movement is posted.
+    if (!prev && DELIVERED_OR_LATER_ORDER_STATUS.has(String(previous.orderStatus || ''))) {
       return { ...none, meta: { state: 'covered', at: c.nowIso, error: null } };
     }
     const wh = await c.stock.defaultWarehouseId(c.profileId);

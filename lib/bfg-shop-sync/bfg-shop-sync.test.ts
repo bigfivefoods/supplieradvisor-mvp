@@ -3,6 +3,7 @@
  * Mocks only: in-memory store and books. No database, no network.
  */
 import assert from 'node:assert/strict';
+import { mapFulfilmentStatus } from './handlers';
 import { createFakePorts, FakeDb } from './fakes';
 import { processSyncRequest, type SyncHttpRequest } from './process';
 import { readSyncConfig, type SyncConfig } from './config';
@@ -902,21 +903,21 @@ async function main() {
     assert.equal(db.invoices[0].status, 'sent', 'the invoice is not touched');
     assert.equal(disp.body.state_version_stored, '2026-11-11T08:00:00.000Z');
     const del = await send(status('delivered', '2026-11-13T12:00:00.000Z', { delivered_at: '2026-11-13T11:55:00.000Z' }));
-    assert.equal(db.orders[0].status, 'shipped');
+    assert.equal(db.orders[0].status, 'delivered', 'shop delivered maps to delivered');
     assert.equal((db.orders[0].metadata as Row).delivered_at, '2026-11-13T11:55:00.000Z');
     assert.equal(del.status, 200);
     // shop aliases: exceptions must not move a shipped order backwards, but ETA still updates
     const hold = await send(status('on_hold', '2026-11-13T13:00:00.000Z', { expected_delivery_date: '2026-11-18' }));
     assert.equal(hold.body.result, 'updated');
-    assert.equal(db.orders[0].status, 'shipped', 'on_hold must not move a shipped order backwards');
+    assert.equal(db.orders[0].status, 'delivered', 'on_hold must not move a delivered order backwards');
     assert.equal(db.orders[0].promised_date, '2026-11-18');
     const delayed = await send(status('delayed', '2026-11-13T14:00:00.000Z', { expected_delivery_date: '2026-11-20' }));
-    assert.equal(db.orders[0].status, 'shipped', 'delayed must not change sales_orders.status');
+    assert.equal(db.orders[0].status, 'delivered', 'delayed must not change sales_orders.status');
     assert.equal(db.orders[0].promised_date, '2026-11-20');
     // an older state_version is stale and writes nothing
     const old = await send(status('processing', '2026-11-10T16:00:00.000Z'));
     assert.equal(old.body.result, 'stale');
-    assert.equal(db.orders[0].status, 'shipped');
+    assert.equal(db.orders[0].status, 'delivered');
     assert.equal(db.invoices[0].status, 'sent');
   });
 
@@ -941,9 +942,53 @@ async function main() {
     assert.equal(disp.body.result, 'updated');
     assert.equal(db.orders[0].status, 'processing', 'dispatching maps to processing');
     const done = await send(status('completed', '2026-11-14T10:00:00.000Z', { delivered_at: '2026-11-14T09:50:00.000Z' }));
-    assert.equal(db.orders[0].status, 'shipped', 'completed maps to shipped');
+    assert.equal(db.orders[0].status, 'delivered', 'completed maps to delivered');
     assert.equal((db.orders[0].metadata as Row).delivered_at, '2026-11-14T09:50:00.000Z');
     assert.equal(done.status, 200);
+  });
+
+  await test('order.status delivered: never downgrades a delivered order, delivered_at set once, idempotent (SO-20261123-Y6J0 case)', async () => {
+    const { send, db } = setup();
+    await send(placed());
+    const status = (s: string, v: string, extra: Row = {}): Env => ({
+      event: 'order.status',
+      key: `order.status:bfg-shop-abc123def:${v}`,
+      state: v,
+      data: { reference: 'bfg-shop-abc123def', fulfilment_status: s, payment_status: 'paid', courier: '', tracking_reference: '', expected_delivery_date: null, delivered_at: null, ...extra },
+    });
+    // SupplierAdvisor® marked the order delivered by hand at 14:55 SAST.
+    db.orders[0].status = 'delivered';
+    db.orders[0].metadata = { ...(db.orders[0].metadata as Row), delivered_at: '2026-12-10T12:55:00.000Z' };
+    // The website's inbound delivered sync arrives later (15:42 SAST).
+    const r1 = await send(status('delivered', '2026-12-10T13:42:38.008Z'));
+    assert.equal(r1.status, 200);
+    assert.equal(db.orders[0].status, 'delivered', 'shop delivered must not downgrade to shipped');
+    assert.equal((db.orders[0].metadata as Row).delivered_at, '2026-12-10T12:55:00.000Z', 'delivered_at is not reset');
+    // A newer dispatched / shipped-level event, and a completed event, do not move it backwards either.
+    await send(status('dispatched', '2026-12-10T14:00:00.000Z'));
+    assert.equal(db.orders[0].status, 'delivered');
+    await send(status('completed', '2026-12-10T14:10:00.000Z', { delivered_at: '2026-12-10T14:05:00.000Z' }));
+    assert.equal(db.orders[0].status, 'delivered');
+    assert.equal((db.orders[0].metadata as Row).delivered_at, '2026-12-10T12:55:00.000Z');
+    // Same event again (replay with a new key but same state): nothing changes.
+    const before = JSON.stringify(db.orders[0]);
+    await send(status('delivered', '2026-12-10T14:10:00.000Z'));
+    assert.equal(JSON.stringify(db.orders[0]), before, 'repeat event is a noop');
+  });
+
+  await test('mapFulfilmentStatus: forward only', async () => {
+    assert.equal(mapFulfilmentStatus('shipped', 'delivered'), 'delivered');
+    assert.equal(mapFulfilmentStatus('delivered', 'delivered'), 'delivered');
+    assert.equal(mapFulfilmentStatus('delivered', 'dispatched'), 'delivered');
+    assert.equal(mapFulfilmentStatus('delivered', 'out_for_delivery'), 'delivered');
+    assert.equal(mapFulfilmentStatus('delivered', 'processing'), 'delivered');
+    assert.equal(mapFulfilmentStatus('delivered', 'confirmed'), 'delivered');
+    assert.equal(mapFulfilmentStatus('shipped', 'processing'), 'shipped');
+    assert.equal(mapFulfilmentStatus('shipped', 'completed'), 'delivered');
+    assert.equal(mapFulfilmentStatus('processing', 'dispatched'), 'shipped');
+    assert.equal(mapFulfilmentStatus('invoiced', 'dispatched'), 'shipped');
+    assert.equal(mapFulfilmentStatus('invoiced', 'confirmed'), 'invoiced');
+    assert.equal(mapFulfilmentStatus('cancelled', 'delivered'), 'cancelled');
   });
 
   // ── order.refund ──────────────────────────────────────────────────────────
