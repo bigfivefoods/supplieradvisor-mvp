@@ -1,6 +1,6 @@
-# DRY RUN ONLY: Ranmore / Feed More receipts JE-01308 and JE-01309 (10 Dec 2026)
+# Ranmore / Feed More receipts JE-01308 and JE-01309: option 1, prepared, NOT APPLIED (10 Dec 2026)
 
-**Not applied. Production rows are unchanged.** Dr Craig Muller must approve this before anything is posted.
+**Not applied. Production rows are unchanged.** Dr Craig Muller chose option 1: AR 1180-0000325 ("AR — Feed More", customer 325). The ready-to-apply SQL is prepared in this draft PR, but posting it needs his explicit go-ahead.
 Read-only check: `2026-12-10-ranmore-receipts.dry-run.sql` (SELECT only).
 
 ## The invoices exist
@@ -18,20 +18,57 @@ Read-only check: `2026-12-10-ranmore-receipts.dry-run.sql` (SELECT only).
 - On 30 Nov the shop issued tax invoices INV-2026-0007 and INV-2026-0008 on the same orders. The sync never re-created the SupplierAdvisor® invoices (`shop_sa_links.paid_sent_at` is empty).
 - So each receipt was coded to Sales, VAT-inclusive.
 
-## Proposed (per receipt, both dated 30 Nov 2026, source `correction`)
-| Journal | Dr | Cr |
-|---|---|---|
-| A. Recognise AR INV-2026-0007 | 1180-0000325 AR (Feed More) 19,688.00 | 4100 17,120.00; 2120 VAT output 2,568.00 |
-| B. Reclass JE-01309 from Sales to AR | 4100 19,688.00 | 1180-0000325 19,688.00 |
-| A. Recognise AR INV-2026-0008 | 1180-0000325 3,082.00 | 4100 2,680.00; 2120 402.00 |
-| B. Reclass JE-01308 from Sales to AR | 4100 3,082.00 | 1180-0000325 3,082.00 |
+## Ready-to-apply SQL (not run)
+`docs/corrections/2026-12-10-ranmore-receipts.apply.sql` contains one transaction (`begin;` … `commit;`) around one DO block. Correction tag: `ranmore-receipts-2026-12-10`.
 
-**Effect:**
-- Sales fall R2,970.00. FY to date goes from R756,021.89 to R753,051.89. December is unchanged, because these entries are dated 30 Nov.
-- VAT output rises R2,970.00, in the Nov–Dec VAT period.
-- AR nets to zero, and the bank is unchanged.
-- JE-01308 and JE-01309 themselves are left as they are. No Ranmore row is edited.
+| # | Journal (dated 30 Nov 2026) | Dr | Cr |
+|---|---|---|---|
+| A1 | Recognise AR INV-2026-0007 | 1180-0000325 19,688.00 | 4100 17,120.00; 2120 2,568.00 |
+| B1 | Settle AR INV-2026-0007: move receipt JE-01309 out of Sales | 4100 19,688.00 | 1180-0000325 19,688.00 |
+| A2 | Recognise AR INV-2026-0008 | 1180-0000325 3,082.00 | 4100 2,680.00; 2120 402.00 |
+| B2 | Settle AR INV-2026-0008: move receipt JE-01308 out of Sales | 4100 3,082.00 | 1180-0000325 3,082.00 |
 
-**Craig to choose:**
-- Use AR 1180-0000325 (customer 325, now "Feed More", where the other Feed More/Ranmore shop orders sit), or the 1130 control.
-- Optionally, re-create the SupplierAdvisor® Finance invoices for INV-2026-0007/0008 instead of posting journals A, so the customer ledger shows them.
+**Bank-line links, done the same way as the #348 correction:**
+- The bank line `ce8fb28f-…` (behind JE-01309) gets `matched_journal_id` = B1.
+- The bank line `2df6a439-…` (behind JE-01308) gets `matched_journal_id` = B2.
+- Each gets `metadata.reconciled_to_existing_settlement` = {journal_id, entry_number, correction, previous_journal_id, shop_invoice_number}.
+- `gl_account_id` is left alone.
+- JE-01308 and JE-01309 themselves are not edited.
+
+**Safety checks; any failure raises and rolls back the whole transaction:**
+- **Idempotent:** it refuses to run if any journal carries the tag `ranmore-receipts-2026-12-10`, or if a bank line is already relinked.
+- **Receipts unchanged:** each receipt is still dated 30 Nov, has exactly two lines (Dr 1110 / Cr 4100 for the gross amount), and is not reversed.
+- **Shop invoices:** each is still `paid` with the same ex-VAT, VAT and total.
+- **Bank lines:** each still points at its receipt journal, and the amount matches.
+- **Accounts:** the account ids are still 886, 26 and 16.
+- **Period:** November 2026 is not locked.
+- **New journals:** exactly four are created, and each one balances.
+- **Before commit:**
+  - the profile's debits equal its credits;
+  - the expected totals hold: FY revenue 753,051.89, Dec revenue 110,839.00, 2120 Nov–Dec 20,990.86, AR 1180-0000325 0.00, bank 105,756.75.
+
+**Tested locally** in pglite, a throwaway in-memory Postgres. It used a copy of the production numbering function and seeded totals that match production.
+- First run: created four journals with the lines above, and relinked both bank lines to the two settlement journals.
+- Second run: refused with "STOP correction ranmore-receipts-2026-12-10 already applied".
+
+## Dry run on production (read-only, SELECT-computed)
+`docs/corrections/2026-12-10-ranmore-receipts.dry-run.sql` models the four journals as CTE rows, so nothing is written.
+
+| | Before | After (computed) |
+|---|---:|---:|
+| FY-to-date revenue (1 Mar 2026 – 28 Feb 2027) | 756,021.89 | 753,051.89 |
+| December revenue | 110,839.00 | 110,839.00 (unchanged) |
+| VAT output 2120, Nov–Dec period (1 Nov – 31 Dec) | 18,020.86 | 20,990.86 (+2,970.00) |
+| AR 1180-0000325 | 0.00 | 0.00 |
+| INV-2026-0007 receivable | 0.00 (nothing recognised) | 0.00 (19,688.00 recognised by A1, 19,688.00 settled by B1) |
+| INV-2026-0008 receivable | 0.00 (nothing recognised) | 0.00 (3,082.00 recognised by A2, 3,082.00 settled by B2) |
+| Bank 1110 | 105,756.75 | 105,756.75 |
+| Ledger debits = credits | balanced | balanced |
+
+**Preconditions checked:**
+- Both receipts are still Dr 1110 / Cr 4100 for the full amount and are not reversed.
+- Both bank lines still point at their receipt journals.
+- Both shop invoices are `paid` and match to the cent.
+- No journal with the correction tag exists yet.
+
+**Side note:** the new journals are not linked to a SupplierAdvisor® Finance invoice record, because none exists for INV-2026-0007 or INV-2026-0008 (the twins were voided).
