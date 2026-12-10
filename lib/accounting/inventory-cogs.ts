@@ -1,6 +1,8 @@
 /**
- * IAS 2 (simplified): when an AR sales invoice sells goods that already sit
- * on 1140 at a known unit cost, post Dr 5100 · Cr 1140.
+ * IAS 2 (simplified): when an AR sales invoice sells goods at a known unit cost,
+ * post Dr 5100 · Cr 1140 (default), or Dr 5100 · Cr 2130 when the company is in
+ * COGS_AT_DISPATCH_PROFILE_IDS (inventory then leaves 1140 at dispatch — see
+ * cogs-dispatch.ts).
  *
  * Cost is resolved from real fields only (line unit_cost, then last
  * stock_movements.unit_cost). Catalogue cost_price is not IAS 2 stock cost
@@ -18,6 +20,7 @@ import {
 import { round2 } from '@/lib/accounting/server';
 import { priceForCurrency } from '@/lib/inventory/priceForCurrency';
 import { arRevenueCodeForInvoice } from '@/lib/accounting/contract-liability';
+import { invoiceCogsCreditCode } from '@/lib/accounting/cogs-dispatch';
 
 export const INVENTORY_CODE = '1140';
 export const COGS_CODE = '5100';
@@ -522,7 +525,9 @@ export async function postCogsOnInvoice(opts: {
   }
 
   const cogsId = await resolveCoaAccountIdByCode(opts.profileId, COGS_CODE);
-  const invIdGl = await resolveCoaAccountIdByCode(opts.profileId, INVENTORY_CODE);
+  // 1140 by default; 2130 when the company books cost out of inventory at dispatch (cogs-dispatch.ts)
+  const creditCode = invoiceCogsCreditCode(opts.profileId);
+  const invIdGl = await resolveCoaAccountIdByCode(opts.profileId, creditCode);
   if (!cogsId || !invIdGl) {
     const stamp = {
       ...meta,
@@ -549,6 +554,7 @@ export async function postCogsOnInvoice(opts: {
       invoice_id: inv.id,
       invoice_number: inv.invoice_number || null,
       cogs_amount: amount,
+      cogs_credit_code: creditCode,
     },
     lines: cogsJournalLines({
       cogsAccountId: cogsId,

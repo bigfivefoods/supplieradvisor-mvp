@@ -178,6 +178,7 @@ export function assembleVatDocuments(input: {
       source === 'invoice_recognition' ||
       source === 'invoice_settlement' ||
       source === 'invoice_cogs' ||
+      source === 'dispatch_cogs' ||
       source === 'vat201_settlement'
     ) {
       continue;
