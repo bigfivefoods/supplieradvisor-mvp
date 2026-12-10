@@ -6,6 +6,7 @@ on:
     paths:
       - 'supabase/migrations/2026120*_bfg_*stock*.sql'
       - 'supabase/migrations/20261211_stock_allocation*.sql'
+      - 'supabase/migrations/20261212_stock_dispatch_rebalance.sql'
       - 'supabase/rollbacks/20261211_stock_allocation_rollback.sql'
       - 'supabase/tests/stock-allocation/**'
       - 'lib/inventory/allocation*.ts'
