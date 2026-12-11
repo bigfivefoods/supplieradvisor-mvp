@@ -4,6 +4,12 @@ import { DEFAULT_CHART_OF_ACCOUNTS, DEFAULT_TAX_RATES } from './coa';
 import { overlayLedgerFiscalYear } from '@/lib/accounting/fiscal';
 import { readCompanyFiscalYearStart } from '@/lib/accounting/fiscal-year-sync';
 import { formatDocumentNumber } from '@/lib/accounting/document-number';
+import {
+  highestJournalSuffix,
+  insertJournalWithNumberRetry,
+  safeNextJournalNumber,
+  type JournalInsertResult,
+} from '@/lib/accounting/journal-number';
 
 export { formatDocumentNumber } from '@/lib/accounting/document-number';
 
@@ -84,6 +90,74 @@ export async function getOrCreateSettings(profileId: number): Promise<Accounting
   return overlayLedgerFiscalYear(created as AccountingSettings, companyFy);
 }
 
+/** Highest numeric journal suffix in use for this company and prefix (0 when none). */
+async function highestExistingJournalSuffix(profileId: number, prefix: string): Promise<number> {
+  const supabase = getSupabaseServer();
+  // Newest rows by id, and the highest by text, so a counter left behind by SQL inserts or imports is found either way.
+  const [byId, byNumber] = await Promise.all([
+    supabase
+      .from('journal_entries')
+      .select('entry_number')
+      .eq('profile_id', profileId)
+      .like('entry_number', `${prefix}-%`)
+      .order('id', { ascending: false })
+      .limit(200),
+    supabase
+      .from('journal_entries')
+      .select('entry_number')
+      .eq('profile_id', profileId)
+      .like('entry_number', `${prefix}-%`)
+      .order('entry_number', { ascending: false })
+      .limit(200),
+  ]);
+  const numbers = [...(byId.data || []), ...(byNumber.data || [])].map(
+    (r) => (r as { entry_number: string | null }).entry_number
+  );
+  return highestJournalSuffix(prefix, numbers);
+}
+
+/**
+ * Self-heal: move accounting_settings.next_journal_number above the highest journal number in use.
+ * Never lowers the counter. Returns the counter after the resync.
+ */
+export async function resyncJournalCounter(profileId: number): Promise<number> {
+  const settings = await getOrCreateSettings(profileId);
+  const prefix = String(settings.journal_prefix || 'JE').trim() || 'JE';
+  const highest = await highestExistingJournalSuffix(profileId, prefix);
+  const target = safeNextJournalNumber(settings.next_journal_number, highest);
+  if (target > Number(settings.next_journal_number || 0)) {
+    const supabase = getSupabaseServer();
+    await supabase
+      .from('accounting_settings')
+      .update({ next_journal_number: target, updated_at: new Date().toISOString() })
+      .eq('profile_id', profileId)
+      .or(`next_journal_number.is.null,next_journal_number.lt.${target}`);
+    const { invalidateAccountingReads } = await import('@/lib/accounting/read-cache');
+    invalidateAccountingReads(profileId);
+  }
+  return target;
+}
+
+/**
+ * Insert a journal_entries header with an auto-numbered entry_number. When the number collides
+ * (uq_je_profile_entry_number) the counter is resynced above the highest number in use and the insert is retried
+ * (3 attempts). A caller-supplied explicitNumber is tried once and never replaced.
+ */
+export async function insertJournalEntryWithNumber<T>(
+  profileId: number,
+  attempt: (entryNumber: string) => Promise<JournalInsertResult<T>>,
+  explicitNumber?: string | null
+) {
+  return insertJournalWithNumberRetry<T>({
+    allocate: () => nextDocumentNumber(profileId, 'journal'),
+    resync: async () => {
+      await resyncJournalCounter(profileId);
+    },
+    attempt,
+    explicitNumber,
+  });
+}
+
 export async function nextDocumentNumber(
   profileId: number,
   kind: 'ar' | 'ap' | 'journal'
@@ -121,8 +195,12 @@ export async function nextDocumentNumber(
     await bump({ next_ap_number: n + 1 });
     return formatDocumentNumber(prefix, n);
   }
-  const n = Number(settings.next_journal_number || 1);
   const prefix = settings.journal_prefix || 'JE';
+  // Never hand out a number that journal_entries already holds (counter left behind by SQL inserts or imports).
+  const n = safeNextJournalNumber(
+    settings.next_journal_number,
+    await highestExistingJournalSuffix(profileId, String(prefix).trim() || 'JE')
+  );
   await bump({ next_journal_number: n + 1 });
   return formatDocumentNumber(prefix, n);
 }
