@@ -4,7 +4,7 @@ import { getSupabaseServer } from '@/lib/supabase/server-client';
 import { assertAccountingAccess } from '@/lib/accounting/access';
 import {
   linesAreBalanced,
-  nextDocumentNumber,
+  insertJournalEntryWithNumber,
   parseCompanyId,
   round2,
 } from '@/lib/accounting/server';
@@ -201,28 +201,38 @@ async function journalsPost(request: NextRequest) {
       }
     }
 
-    const entryNumber =
-      body.entry_number || (await nextDocumentNumber(companyId, 'journal'));
     const supabase = getSupabaseServer();
 
-    const { data: entry, error } = await supabase
-      .from('journal_entries')
-      .insert({
-        profile_id: companyId,
-        entry_number: entryNumber,
-        entry_date: entryDate,
-        memo: body.memo || null,
-        status,
-        source: body.source || 'manual',
-        source_id: body.source_id || null,
-        currency: body.currency || 'ZAR',
-        entity_id: body.entity_id || null,
-        created_by: _gate.userId || privyUserId || body.created_by || null,
-        posted_at: status === 'posted' ? new Date().toISOString() : null,
-        metadata: body.metadata || {},
-      })
-      .select('*')
-      .single();
+    // Auto numbers resync and retry if the counter fell behind journal_entries; an explicit number is never replaced.
+    const {
+      data: entry,
+      error,
+      entryNumber,
+    } = await insertJournalEntryWithNumber(
+      companyId,
+      async (number) => {
+        const res = await supabase
+          .from('journal_entries')
+          .insert({
+            profile_id: companyId,
+            entry_number: number,
+            entry_date: entryDate,
+            memo: body.memo || null,
+            status,
+            source: body.source || 'manual',
+            source_id: body.source_id || null,
+            currency: body.currency || 'ZAR',
+            entity_id: body.entity_id || null,
+            created_by: _gate.userId || privyUserId || body.created_by || null,
+            posted_at: status === 'posted' ? new Date().toISOString() : null,
+            metadata: body.metadata || {},
+          })
+          .select('*')
+          .single();
+        return { data: res.data, error: res.error };
+      },
+      body.entry_number || null
+    );
 
     if (error || !entry) {
       return NextResponse.json(
@@ -530,31 +540,35 @@ export async function PATCH(request: NextRequest) {
         );
       }
 
-      const entryNumber = await nextDocumentNumber(companyId, 'journal');
-
-      const { data: revEntry, error: revErr } = await supabase
-        .from('journal_entries')
-        .insert({
-          profile_id: companyId,
-          entry_number: entryNumber,
-          entry_date: reverseDate,
-          memo:
-            body.memo ||
-            `Reversal of ${existing.entry_number || `JE-${id}`}${existing.memo ? `: ${existing.memo}` : ''}`,
-          status: 'posted',
-          source: 'reversal',
-          source_id: String(id),
-          currency: existing.currency || 'ZAR',
-          entity_id: existing.entity_id || null,
-          created_by: privyUserId || null,
-          posted_at: new Date().toISOString(),
-          metadata: {
-            reverses_journal_id: id,
-            reverses_entry_number: existing.entry_number,
-          },
-        })
-        .select('*')
-        .single();
+      const { data: revEntry, error: revErr } = await insertJournalEntryWithNumber(
+        companyId,
+        async (number) => {
+          const res = await supabase
+            .from('journal_entries')
+            .insert({
+              profile_id: companyId,
+              entry_number: number,
+              entry_date: reverseDate,
+              memo:
+                body.memo ||
+                `Reversal of ${existing.entry_number || `JE-${id}`}${existing.memo ? `: ${existing.memo}` : ''}`,
+              status: 'posted',
+              source: 'reversal',
+              source_id: String(id),
+              currency: existing.currency || 'ZAR',
+              entity_id: existing.entity_id || null,
+              created_by: privyUserId || null,
+              posted_at: new Date().toISOString(),
+              metadata: {
+                reverses_journal_id: id,
+                reverses_entry_number: existing.entry_number,
+              },
+            })
+            .select('*')
+            .single();
+          return { data: res.data, error: res.error };
+        }
+      );
 
       if (revErr || !revEntry) {
         if (isAlreadyReversedRefusal(revErr?.message)) {
@@ -802,24 +816,26 @@ export async function PATCH(request: NextRequest) {
           counterparty: l.counterparty || null,
           tax_code: l.tax_code || null,
         }));
-        const revNumber = await nextDocumentNumber(companyId, 'journal');
-        const insertedRev = await supabase
-          .from('journal_entries')
-          .insert({
-            profile_id: companyId,
-            entry_number: revNumber,
-            entry_date: revDate,
-            memo: `Reversal before correction of ${target.entry_number || `JE-${targetId}`}`,
-            status: 'posted',
-            source: 'reversal',
-            source_id: String(targetId),
-            currency: target.currency || existing.currency || 'ZAR',
-            created_by: privyUserId || null,
-            posted_at: new Date().toISOString(),
-            metadata: { reverses_journal_id: targetId, part_of_correction: true },
-          })
-          .select('*')
-          .single();
+        const insertedRev = await insertJournalEntryWithNumber(companyId, async (number) => {
+          const res = await supabase
+            .from('journal_entries')
+            .insert({
+              profile_id: companyId,
+              entry_number: number,
+              entry_date: revDate,
+              memo: `Reversal before correction of ${target.entry_number || `JE-${targetId}`}`,
+              status: 'posted',
+              source: 'reversal',
+              source_id: String(targetId),
+              currency: target.currency || existing.currency || 'ZAR',
+              created_by: privyUserId || null,
+              posted_at: new Date().toISOString(),
+              metadata: { reverses_journal_id: targetId, part_of_correction: true },
+            })
+            .select('*')
+            .single();
+          return { data: res.data, error: res.error };
+        });
 
         if (insertedRev.error || !insertedRev.data) {
           return NextResponse.json(
@@ -857,29 +873,34 @@ export async function PATCH(request: NextRequest) {
         }
       }
 
-      const corrNumber = await nextDocumentNumber(companyId, 'journal');
       const originLabel = existing.entry_number || `JE-${id}`;
-      const { data: corrEntry, error: corrErr } = await supabase
-        .from('journal_entries')
-        .insert({
-          profile_id: companyId,
-          entry_number: corrNumber,
-          entry_date: revDate,
-          memo: body.memo || `Correction of ${originLabel}`,
-          status: 'posted',
-          source: 'correction',
-          source_id: String(targetId),
-          currency: target.currency || existing.currency || 'ZAR',
-          created_by: privyUserId || null,
-          posted_at: new Date().toISOString(),
-          metadata: {
-            corrects_journal_id: targetId,
-            reverse_journal_id: revEntry?.id || null,
-            originally_journal_id: id,
-          },
-        })
-        .select('*')
-        .single();
+      const { data: corrEntry, error: corrErr } = await insertJournalEntryWithNumber(
+        companyId,
+        async (number) => {
+          const res = await supabase
+            .from('journal_entries')
+            .insert({
+              profile_id: companyId,
+              entry_number: number,
+              entry_date: revDate,
+              memo: body.memo || `Correction of ${originLabel}`,
+              status: 'posted',
+              source: 'correction',
+              source_id: String(targetId),
+              currency: target.currency || existing.currency || 'ZAR',
+              created_by: privyUserId || null,
+              posted_at: new Date().toISOString(),
+              metadata: {
+                corrects_journal_id: targetId,
+                reverse_journal_id: revEntry?.id || null,
+                originally_journal_id: id,
+              },
+            })
+            .select('*')
+            .single();
+          return { data: res.data, error: res.error };
+        }
+      );
 
       if (corrErr || !corrEntry) {
         if (revEntry && !correctionOnly) await dropJournal(Number(revEntry.id));

@@ -3,7 +3,13 @@
  */
 import { getSupabaseServer } from '@/lib/supabase/server-client';
 import { invalidateLearnedPatterns } from '@/lib/banking/learning';
-import { ensureDefaultCoa, nextDocumentNumber, round2 } from '@/lib/accounting/server';
+import {
+  ensureDefaultCoa,
+  nextDocumentNumber,
+  resyncJournalCounter,
+  round2,
+} from '@/lib/accounting/server';
+import { insertJournalWithNumberRetry } from '@/lib/accounting/journal-number';
 import { isPeriodLocked } from '@/lib/accounting/period-lock';
 
 export type JournalLineInput = {
@@ -217,30 +223,43 @@ export async function postBalancedJournal(opts: {
     }
   }
 
-  let entryNumber: string;
-  try {
-    entryNumber = await nextDocumentNumber(opts.profileId, 'journal');
-  } catch {
-    entryNumber = `JE-MFG-${Date.now()}`;
-  }
-
-  const { data: entry, error: jeErr } = await supabase
-    .from('journal_entries')
-    .insert({
-      profile_id: opts.profileId,
-      entry_number: entryNumber,
-      entry_date: opts.entryDate.slice(0, 10),
-      memo: opts.memo.slice(0, 500),
-      status,
-      source: opts.source,
-      source_id: opts.sourceId || null,
-      currency: opts.currency || 'ZAR',
-      created_by: opts.createdBy || null,
-      posted_at: status === 'posted' ? new Date().toISOString() : null,
-      metadata: opts.metadata || {},
-    })
-    .select('id, entry_number')
-    .single();
+  // A counter left behind by SQL inserts makes the number collide (uq_je_profile_entry_number): resync and retry.
+  const {
+    data: entry,
+    error: jeErr,
+    entryNumber,
+  } = await insertJournalWithNumberRetry<{ id: number | string; entry_number: string | null }>({
+    allocate: async () => {
+      try {
+        return await nextDocumentNumber(opts.profileId, 'journal');
+      } catch {
+        return `JE-MFG-${Date.now()}`;
+      }
+    },
+    resync: async () => {
+      await resyncJournalCounter(opts.profileId);
+    },
+    attempt: async (number) => {
+      const res = await supabase
+        .from('journal_entries')
+        .insert({
+          profile_id: opts.profileId,
+          entry_number: number,
+          entry_date: opts.entryDate.slice(0, 10),
+          memo: opts.memo.slice(0, 500),
+          status,
+          source: opts.source,
+          source_id: opts.sourceId || null,
+          currency: opts.currency || 'ZAR',
+          created_by: opts.createdBy || null,
+          posted_at: status === 'posted' ? new Date().toISOString() : null,
+          metadata: opts.metadata || {},
+        })
+        .select('id, entry_number')
+        .single();
+      return { data: res.data, error: res.error };
+    },
+  });
 
   if (jeErr || !entry) {
     return {
