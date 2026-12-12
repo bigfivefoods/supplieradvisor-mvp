@@ -215,18 +215,38 @@ type LineItem = {
   amount?: number;
   quantity?: number;
   unit_price?: number;
+  /** Optional cost-allocation tags on supplier bill lines (cost centre / work centre / product). */
+  business_unit_id?: number | null;
+  work_center_id?: number | null;
+  product_id?: number | null;
 };
 
-function itemAmounts(items: unknown): Array<{ accountId: number; amount: number }> {
+type ItemSplit = {
+  accountId: number;
+  amount: number;
+  businessUnitId?: number | null;
+  workCenterId?: number | null;
+  productId?: number | null;
+};
+
+function itemAmounts(items: unknown): ItemSplit[] {
   if (!Array.isArray(items)) return [];
-  const out: Array<{ accountId: number; amount: number }> = [];
+  const out: ItemSplit[] = [];
   for (const raw of items as LineItem[]) {
     const aid = Number(raw.account_id || 0);
     const amt =
       raw.amount != null
         ? Number(raw.amount)
         : Number(raw.quantity || 1) * Number(raw.unit_price || 0);
-    if (aid > 0 && amt > 0) out.push({ accountId: aid, amount: round2(amt) });
+    const pos = (v: unknown) => (Number(v) > 0 ? Number(v) : null);
+    if (aid > 0 && amt > 0)
+      out.push({
+        accountId: aid,
+        amount: round2(amt),
+        businessUnitId: pos(raw.business_unit_id),
+        workCenterId: pos(raw.work_center_id),
+        productId: pos(raw.product_id),
+      });
   }
   return out;
 }
@@ -562,13 +582,17 @@ export async function recognizeInvoiceIfNeeded(opts: {
       };
     }
     if (useSplits) {
+      const billPoId = invoiceLinkedPurchaseOrderId(inv);
       for (const s of splits) {
         lines.push({
           accountId: s.accountId,
           debit: s.amount,
           credit: 0,
-          memo,
+          memo: s.productId ? (memo + ' [product ' + s.productId + ']').slice(0, 500) : memo,
           counterparty,
+          businessUnitId: s.businessUnitId ?? null,
+          workCenterId: s.workCenterId ?? null,
+          purchaseOrderId: billPoId ? Number(billPoId) : null,
         });
       }
     } else {
@@ -629,6 +653,16 @@ export async function recognizeInvoiceIfNeeded(opts: {
     ...meta,
     ...extraMeta,
   };
+
+  if (!isAr) {
+    // PO deposits already sit on the supplier's 2180 account: offset them against this bill.
+    try {
+      const { applyApDepositsToBill } = await import('@/lib/accounting/purchase-to-pay-server');
+      await applyApDepositsToBill({ profileId: opts.profileId, invoice: inv });
+    } catch (e) {
+      console.warn('[invoice-gl] AP deposit application', e instanceof Error ? e.message : e);
+    }
+  }
 
   if (isAr) {
     const dep = await applyArDepositsIfNeeded({

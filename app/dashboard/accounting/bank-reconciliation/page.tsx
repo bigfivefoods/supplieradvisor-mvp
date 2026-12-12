@@ -157,6 +157,18 @@ function Inner() {
     tax_amount: '',
     tax_code: '',
   });
+  /** Optional PO when an outflow is coded to a supplier account (2180): records it as a deposit on that PO. */
+  const [allocPoId, setAllocPoId] = useState('');
+  const [openPos, setOpenPos] = useState<
+    Array<{
+      id: number;
+      po_number?: string | null;
+      supplier_name?: string | null;
+      total_amount?: number | null;
+      amount_paid?: number | null;
+      status?: string | null;
+    }>
+  >([]);
   const [postingId, setPostingId] = useState<string | number | null>(null);
   const [matchInvoiceId, setMatchInvoiceId] = useState('');
   const [selectedIds, setSelectedIds] = useState<Set<string | number>>(new Set());
@@ -904,6 +916,7 @@ function Inner() {
           action: alreadyAllocated ? 'reallocate' : 'allocate',
           bank_transaction_id: showAllocate.id,
           gl_account_id: Number(allocForm.gl_account_id),
+          purchase_order_id: allocPoId ? Number(allocPoId) : undefined,
           memo: allocForm.memo || null,
           tax_amount: allocForm.tax_amount ? Number(allocForm.tax_amount) : 0,
           tax_code: allocForm.tax_code || showAllocate.tax_code || undefined,
@@ -914,7 +927,13 @@ function Inner() {
         }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed');
+      if (!res.ok) {
+        if (data.suggested_gl_account_id) {
+          // Payment to a set-up supplier: steer it to their 2180 account instead of cost of sales.
+          setAllocForm((f) => ({ ...f, gl_account_id: String(data.suggested_gl_account_id) }));
+        }
+        throw new Error(data.error || 'Failed');
+      }
       toast.success(
         alreadyAllocated
           ? `Re-allocated · journal ${data.entryNumber}`
@@ -922,6 +941,7 @@ function Inner() {
       );
       setShowAllocate(null);
       setAllocForm({ gl_account_id: '', memo: '', tax_amount: '', tax_code: '' });
+      setAllocPoId('');
       void load();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed');
@@ -2926,6 +2946,52 @@ function Inner() {
                 accounts={coa}
               />
             </Field>
+            {Number(showAllocate.amount) < 0 &&
+            /^2180-/.test(
+              String(coa.find((a) => String(a.id) === String(allocForm.gl_account_id))?.code || '')
+            ) ? (
+              <Field label="Deposit on purchase order (optional)">
+                <select
+                  className="input"
+                  value={allocPoId}
+                  onFocus={() => {
+                    if (openPos.length) return;
+                    const params = new URLSearchParams({ companyId: String(companyId) });
+                    if (privyUserId) params.set('privyUserId', privyUserId);
+                    void fetch('/api/suppliers/purchase-orders?' + params.toString())
+                      .then((r) => r.json())
+                      .then((d) => {
+                        const list = (d.purchaseOrders || d.orders || d.pos || []) as typeof openPos;
+                        setOpenPos(
+                          list.filter(
+                            (p) =>
+                              !['cancelled', 'canceled', 'void', 'closed', 'rejected'].includes(
+                                String(p.status || '').toLowerCase()
+                              ) && Number(p.amount_paid || 0) < Number(p.total_amount || 0) - 0.01
+                          )
+                        );
+                      })
+                      .catch(() => undefined);
+                  }}
+                  onChange={(e) => setAllocPoId(e.target.value)}
+                >
+                  <option value="">No PO — payment on account / against a bill</option>
+                  {openPos.map((p) => (
+                    <option key={p.id} value={String(p.id)}>
+                      {(p.po_number || 'PO ' + p.id) +
+                        ' · ' +
+                        formatMoney(Number(p.total_amount || 0)) +
+                        ' · paid ' +
+                        formatMoney(Number(p.amount_paid || 0))}
+                    </option>
+                  ))}
+                </select>
+                <p className="mt-1 text-[11px] text-slate-500">
+                  Books Dr supplier account · Cr bank, linked to the PO. When the bill or goods receipt posts, the
+                  deposit is offset and only the balance stays owing.
+                </p>
+              </Field>
+            ) : null}
             <Field label="Memo">
               <input
                 value={allocForm.memo}
