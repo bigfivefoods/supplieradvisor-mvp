@@ -1025,6 +1025,11 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ error: orderIns.error }, { status: 500 });
       }
       const order = orderIns.data;
+      const orderStock = await salesOrderStock(order as Record<string, unknown>, {
+        companyId,
+        previousStatus: null,
+        actor: 'supplieradvisor:sales-order:' + String(_gate.userId || 'seller'),
+      });
 
       await supabase
         .from('customer_quotes')
@@ -1036,6 +1041,7 @@ export async function POST(request: NextRequest) {
         order,
         type: 'order',
         action: 'convert_to_order',
+        stock: orderStock,
       });
     }
 
@@ -2100,6 +2106,14 @@ export async function POST(request: NextRequest) {
     let buyerNotified = false;
     let buyerEmailRecipients = 0;
     let documentOut = inserted.data as Record<string, unknown>;
+    let orderStock: SoStockOutcomeLite | null = null;
+    if (kind === 'order') {
+      orderStock = await salesOrderStock(documentOut, {
+        companyId,
+        previousStatus: null,
+        actor: 'supplieradvisor:sales-order:' + String(_gate.userId || 'seller'),
+      });
+    }
     if (kind === 'invoice') {
       const sourcePoId =
         body.source_po_id != null
@@ -2263,6 +2277,7 @@ export async function POST(request: NextRequest) {
       invoiceSharedToBuyer,
       buyerNotified,
       buyerEmailRecipients,
+      ...(kind === 'order' ? { stock: orderStock } : {}),
     });
   } catch (e: unknown) {
     return NextResponse.json({ error: e instanceof Error ? e.message : 'Error' }, { status: 500 });
@@ -2583,6 +2598,38 @@ export async function PATCH(request: NextRequest) {
       }
     }
 
+    // Sales orders: shipping posts the stock issue first, and is refused when the goods are not there.
+    let priorOrder: Record<string, unknown> | null = null;
+    let orderStock: SoStockOutcomeLite | null = null;
+    const soActor = 'supplieradvisor:sales-order:' + String(_gate.userId || 'seller');
+    if (kind === 'order') {
+      const { data: prior } = await supabase
+        .from('sales_orders')
+        .select('*')
+        .eq('id', docId)
+        .eq('profile_id', companyId)
+        .maybeSingle();
+      priorOrder = (prior as Record<string, unknown> | null) || null;
+      if (priorOrder && updates.status !== undefined) {
+        const { salesOrderPhase, dispatchRefusedMessage } = await import('@/lib/inventory/sales-order-allocation');
+        const nextOrder = { ...priorOrder, ...updates };
+        if (salesOrderPhase(updates.status) === 'dispatch' && salesOrderPhase(priorOrder.status) !== 'dispatch') {
+          if (body.skipStockDeduction === true) {
+            // Goods left before stock was tracked: give any holds back, post no issue.
+            orderStock = await salesOrderStock(nextOrder, { companyId, previousStatus: String(priorOrder.status || ''), actor: soActor, deleting: true });
+          } else {
+            orderStock = await salesOrderStock(nextOrder, { companyId, previousStatus: String(priorOrder.status || ''), actor: soActor });
+            if (orderStock && orderStock.failures.length) {
+              return NextResponse.json(
+                { error: dispatchRefusedMessage(orderStock, nextOrder as never), code: 'STOCK_NOT_AVAILABLE', stock: orderStock },
+                { status: 409 }
+              );
+            }
+          }
+        }
+      }
+    }
+
     let data: Record<string, unknown> | null = null;
     let errorMessage = '';
     for (let attempt = 0; attempt < 6; attempt++) {
@@ -2603,6 +2650,10 @@ export async function PATCH(request: NextRequest) {
     }
     if (!data) {
       return NextResponse.json({ error: errorMessage || 'Update failed' }, { status: 500 });
+    }
+
+    if (kind === 'order' && priorOrder && !orderStock && (updates.status !== undefined || updates.items !== undefined)) {
+      orderStock = await salesOrderStock(data, { companyId, previousStatus: String(priorOrder.status || ''), actor: soActor });
     }
 
     if (kind === 'invoice' && data) {
@@ -2634,6 +2685,7 @@ export async function PATCH(request: NextRequest) {
       document: data,
       type: kind,
       shareChecklist,
+      ...(kind === 'order' ? { stock: orderStock } : {}),
     });
   } catch (e: unknown) {
     return NextResponse.json({ error: e instanceof Error ? e.message : 'Error' }, { status: 500 });
@@ -2656,6 +2708,22 @@ export async function DELETE(request: NextRequest) {
     });
     if (!_gate.ok) return _gate.response;
     const supabase = getSupabaseServer();
+    if (kind === 'order') {
+      const { data: doomed } = await supabase
+        .from('sales_orders')
+        .select('*')
+        .eq('id', id)
+        .eq('profile_id', companyId)
+        .maybeSingle();
+      if (doomed) {
+        await salesOrderStock(doomed as Record<string, unknown>, {
+          companyId,
+          previousStatus: String((doomed as Record<string, unknown>).status || ''),
+          actor: 'supplieradvisor:sales-order:' + String(_gate.userId || 'seller'),
+          deleting: true,
+        });
+      }
+    }
     const { error } = await supabase
       .from(TABLES[kind])
       .delete()
@@ -2665,5 +2733,39 @@ export async function DELETE(request: NextRequest) {
     return NextResponse.json({ success: true });
   } catch (e: unknown) {
     return NextResponse.json({ error: e instanceof Error ? e.message : 'Error' }, { status: 500 });
+  }
+}
+
+// ── Sales orders ↔ stock allocation (see lib/inventory/sales-order-allocation.ts) ──
+type SoStockOutcomeLite = Awaited<ReturnType<typeof import('@/lib/inventory/sales-order-allocation').syncSalesOrderStock>>;
+async function salesOrderStock(
+  order: Record<string, unknown>,
+  opts: { companyId: number; previousStatus: string | null; actor: string; deleting?: boolean }
+): Promise<SoStockOutcomeLite | null> {
+  try {
+    const [{ syncSalesOrderStock }, { createSalesOrderStockPort }] = await Promise.all([
+      import('@/lib/inventory/sales-order-allocation'),
+      import('@/lib/inventory/sales-order-allocation-port'),
+    ]);
+    const outcome = await syncSalesOrderStock(createSalesOrderStockPort(), order as never, {
+      profileId: opts.companyId,
+      previousStatus: opts.previousStatus,
+      actor: opts.actor,
+      deleting: opts.deleting,
+    });
+    if (outcome.shortText) {
+      void getSupabaseServer().from('notifications').insert({
+        profile_id: opts.companyId,
+        type: 'stock_short',
+        title: 'Order accepted short of stock: ' + String(order.order_number || 'SO-' + String(order.id)),
+        body: outcome.shortText,
+        metadata: { salesOrderId: Number(order.id), shorts: outcome.shorts, href: '/dashboard/inventory/stock' },
+        read: false,
+      });
+    }
+    return outcome;
+  } catch (e) {
+    console.warn('sales order stock soft-fail', e);
+    return null;
   }
 }
