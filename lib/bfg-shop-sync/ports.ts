@@ -94,6 +94,8 @@ export interface BooksPort {
     paidAt: string;
     bankAccountId: number;
     createdBy: string;
+    /** 'paystack' books the receipt to Paystack clearing (1115) when the company has it. */
+    paymentMethod?: string | null;
   }): Promise<{ ok: boolean; error?: string }>;
   /**
    * Live journal (not reversed) that already recognises this shop order's sale, for example a correction journal

@@ -41,6 +41,7 @@ import {
 } from '@/lib/accounting/ledger-guards';
 
 export { settlementExceedsInvoice } from '@/lib/accounting/ledger-guards';
+import { PAYSTACK_CLEARING_CODE, receiptDebitTarget } from '@/lib/accounting/paystack-clearing';
 
 const ISSUED = new Set([
   'sent',
@@ -693,6 +694,8 @@ export async function settleInvoicePayment(opts: {
   paidAt?: string | null;
   bankAccountId?: number | null;
   createdBy?: string | null;
+  /** 'paystack': debit Paystack clearing (1115) instead of 1110 when the company has 1115. */
+  paymentMethod?: string | null;
 }): Promise<{
   ok: boolean;
   journalId?: number;
@@ -799,8 +802,14 @@ export async function settleInvoicePayment(opts: {
   }
 
   const accts = await invoiceAccounts(opts.profileId);
-  const bankGl = await resolveBankGl(opts.profileId, opts.bankAccountId);
   const isAr = String(opts.invoice.direction || '') !== 'payable';
+  // Paystack receipts sit in clearing (1115) until the PSTK_ payout reaches FNB.
+  const clearingGl =
+    isAr && opts.paymentMethod ? await resolveCoaAccountIdByCode(opts.profileId, PAYSTACK_CLEARING_CODE) : null;
+  const viaClearing =
+    receiptDebitTarget({ paymentMethod: opts.paymentMethod, clearingAccountId: clearingGl, isReceivable: isAr }) ===
+    'paystack_clearing';
+  const bankGl = viaClearing && clearingGl ? clearingGl : await resolveBankGl(opts.profileId, opts.bankAccountId);
   const control = pickSettlementControlAccount(
     Number(meta.control_account_id),
     isAr ? accts.ar : accts.ap
@@ -845,6 +854,7 @@ export async function settleInvoicePayment(opts: {
     metadata: {
       invoice_id: opts.invoice.id,
       payment_id: opts.paymentId,
+      ...(viaClearing ? { receipt_account: 'paystack_clearing', payment_method: 'paystack' } : {}),
     },
     lines,
   });
