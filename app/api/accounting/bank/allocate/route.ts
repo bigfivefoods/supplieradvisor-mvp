@@ -12,6 +12,7 @@ import {
   legacyPrivyFrom,
 } from '@/lib/auth/api-auth';
 import { auditLog } from '@/lib/audit/log';
+import { parseInvoiceMatchSource } from '@/lib/banking/invoice-match-identity';
 
 /**
  * POST — allocate bank txn to GL or match to invoice
@@ -221,10 +222,23 @@ export async function POST(request: NextRequest) {
           { status: 400 }
         );
       }
+      const rawSource = body.invoice_source ?? body.invoiceSource;
+      const invoiceSource = parseInvoiceMatchSource(rawSource);
+      if (rawSource != null && rawSource !== '' && !invoiceSource) {
+        return NextResponse.json(
+          { error: "invoice_source must be 'invoices' or 'customer_invoices'" },
+          { status: 400 }
+        );
+      }
       const result = await matchBankToInvoice({
         profileId: companyId,
         bankTxnId: id,
         invoiceId,
+        invoiceSource,
+        invoiceNumber:
+          typeof (body.invoice_number ?? body.invoiceNumber) === 'string'
+            ? String(body.invoice_number ?? body.invoiceNumber)
+            : null,
         privyUserId,
         method: body.method || 'eft',
       });
