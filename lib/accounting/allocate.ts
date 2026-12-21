@@ -1,6 +1,7 @@
 import { getSupabaseServer } from '@/lib/supabase/server-client';
 import {
   decideQuotedShopInvoiceReceipt,
+  decideSupplementaryShopInvoiceReceipt,
   directCogsAllocationBlocked,
   findExistingSettlementForReceipt,
   invoiceRefsInText,
@@ -565,6 +566,9 @@ type QuotedShopInvoice = {
   crm: { id: number; invoiceNumber: string; status: string; voidReason: string; financeInvoiceId: number } | null;
   /** Live journal that already recognises this sale (correction or portal ledger), if any. */
   liveRecognition: string | null;
+  shopInvoiceId: string;
+  /** Set when this shop invoice supplements another shop invoice. */
+  supplementsInvoiceId: string | null;
 };
 
 /**
@@ -578,12 +582,15 @@ async function quotedShopInvoices(profileId: number, memo: string): Promise<Quot
   const supabase = getSupabaseServer();
   const { data: rows } = await supabase
     .from('shop_invoices')
-    .select('id, number, status, order_id, subtotal_ex_vat_cents, vat_cents, total_inc_vat_cents, issue_date')
+    .select('id, number, status, order_id, supplements_invoice_id, subtotal_ex_vat_cents, vat_cents, total_inc_vat_cents, issue_date')
     .in('number', shop);
   const out: QuotedShopInvoice[] = [];
   for (const si of rows || []) {
     if (['draft', 'void'].includes(String(si.status || '').toLowerCase())) continue;
-    const { data: order } = await supabase.from('shop_orders').select('reference').eq('id', si.order_id).maybeSingle();
+    // Supplementary shop invoices have no order_id (they point at the invoice they supplement).
+    const { data: order } = si.order_id
+      ? await supabase.from('shop_orders').select('reference').eq('id', si.order_id).maybeSingle()
+      : { data: null };
     const ref = order?.reference ? String(order.reference) : '';
     let crm: QuotedShopInvoice['crm'] = null;
     if (ref) {
@@ -646,9 +653,123 @@ async function quotedShopInvoices(profileId: number, memo: string): Promise<Quot
       issueDate: String(si.issue_date || '').slice(0, 10),
       crm,
       liveRecognition,
+      shopInvoiceId: String(si.id),
+      supplementsInvoiceId: si.supplements_invoice_id ? String(si.supplements_invoice_id) : null,
     });
   }
   return out;
+}
+
+/**
+ * Receipt quotes one unpaid supplementary shop tax invoice that nothing has recognised yet.
+ * Post the receipt as the recognition itself: Dr bank (gross), Cr the chosen sales account (ex VAT),
+ * Cr output VAT. Then record the payment on the shop invoice. Returns null to fall back to review.
+ */
+async function recogniseSupplementaryShopInvoiceFromReceipt(opts: {
+  profileId: number;
+  txn: Record<string, unknown>;
+  bankGlId: number;
+  glAccountId: number;
+  amount: number;
+  quoted: QuotedShopInvoice;
+  exVat: number;
+  vat: number;
+  privyUserId?: string | null;
+  markReconciled?: boolean;
+}): Promise<{ ok: true; journalId: number; entryNumber: string } | null> {
+  const supabase = getSupabaseServer();
+  const txn = opts.txn;
+  const entryDate =
+    (txn.txn_date as string | null) ||
+    (txn.tx_date ? String(txn.tx_date).slice(0, 10) : null) ||
+    new Date().toISOString().slice(0, 10);
+  const lock = await isPeriodLocked(opts.profileId, entryDate);
+  if (lock.locked) return null;
+
+  const salesId = Number(opts.glAccountId);
+  const vatId = opts.vat > 0 ? await resolveCoaAccountIdByCode(opts.profileId, defaultVatAccountCode(true)) : null;
+  if (opts.vat > 0 && !vatId) return null;
+
+  // Never recognise the same supplementary invoice twice from the bank.
+  const { data: prior } = await supabase
+    .from('journal_entries')
+    .select('id, status, metadata')
+    .eq('profile_id', opts.profileId)
+    .eq('source', 'bank_allocation')
+    .eq('metadata->>recognises_supplementary_shop_invoice', opts.quoted.shopNumber)
+    .limit(10);
+  if ((prior || []).some((j) => String(j.status || 'posted') === 'posted' && !((j.metadata || {}) as Record<string, unknown>).reversed_by_journal_id)) {
+    return null;
+  }
+
+  const memo = 'Bank receipt ' + opts.quoted.shopNumber + ' (supplementary shop tax invoice): ' + String(txn.description || '');
+  const lines: Array<{ accountId: number; debit: number; credit: number; memo: string }> = [
+    { accountId: opts.bankGlId, debit: round2(opts.amount), credit: 0, memo },
+    { accountId: salesId, debit: 0, credit: opts.exVat, memo },
+  ];
+  if (opts.vat > 0 && vatId) lines.push({ accountId: vatId, debit: 0, credit: opts.vat, memo });
+
+  const posted = await postBalancedJournal({
+    profileId: opts.profileId,
+    entryDate,
+    memo,
+    source: 'bank_allocation',
+    sourceId: String(txn.id),
+    currency: (txn.currency as string) || 'ZAR',
+    createdBy: opts.privyUserId || null,
+    metadata: {
+      bank_transaction_id: txn.id,
+      bank_account_id: txn.bank_account_id,
+      recognises_supplementary_shop_invoice: opts.quoted.shopNumber,
+      shop_invoice_id: opts.quoted.shopInvoiceId,
+      supplements_invoice_id: opts.quoted.supplementsInvoiceId,
+      ex_vat: opts.exVat,
+      vat: opts.vat,
+    },
+    lines,
+  });
+  if (!posted.ok) return null;
+
+  const { error: upErr } = await supabase
+    .from('bank_transactions')
+    .update({
+      allocation_status: 'allocated',
+      gl_account_id: salesId,
+      matched_journal_id: posted.journalId,
+      allocated_at: new Date().toISOString(),
+      allocated_by: opts.privyUserId || null,
+      tax_code: opts.vat > 0 ? 'VAT15' : null,
+      tax_amount: opts.vat,
+      status: opts.markReconciled !== false ? 'reconciled' : txn.status,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', txn.id as string)
+    .eq('profile_id', opts.profileId);
+  if (upErr) return null;
+
+  // Record the receipt on the shop invoice so it no longer shows unpaid. Best effort: the ledger is already posted.
+  try {
+    const paidAt = entryDate + 'T12:00:00.000Z';
+    await supabase.from('shop_invoice_payments').insert({
+      invoice_id: opts.quoted.shopInvoiceId,
+      amount_cents: Math.round(round2(opts.amount) * 100),
+      method: 'eft',
+      reference: (txn.reference as string) || null,
+      paid_at: paidAt,
+      note: 'Bank receipt ' + String(txn.description || '') + ' posted from bank reconciliation (' + posted.entryNumber + ')',
+      recorded_by: opts.privyUserId || null,
+    });
+    await supabase
+      .from('shop_invoices')
+      .update({ status: 'paid', amount_paid_cents: Math.round(round2(opts.amount) * 100), paid_at: paidAt })
+      .eq('id', opts.quoted.shopInvoiceId)
+      .eq('status', 'unpaid');
+  } catch {
+    /* shop invoice status is secondary to the ledger posting */
+  }
+
+  invalidateLearnedPatterns(opts.profileId);
+  return { ok: true, journalId: posted.journalId, entryNumber: posted.entryNumber };
 }
 
 /** Invoice numbers quoted in a narrative that are issued (not draft or void). */
@@ -951,6 +1072,35 @@ export async function allocateBankTransaction(params: AllocateParams): Promise<
             }
           }
           if (!settledToAr) {
+            const supp = decideSupplementaryShopInvoiceReceipt({
+              amount,
+              invoices: shopQuoted.map((x) => ({
+                shopNumber: x.shopNumber,
+                shopStatus: x.shopStatus,
+                isSupplementary: !!x.supplementsInvoiceId,
+                total: x.total,
+                exVat: x.exVat,
+                vat: x.vat,
+                liveRecognition: x.liveRecognition,
+              })),
+            });
+            if (supp.action === 'recognise_supplement_from_receipt') {
+              const done = await recogniseSupplementaryShopInvoiceFromReceipt({
+                profileId: params.profileId,
+                txn,
+                bankGlId,
+                glAccountId: Number(params.glAccountId),
+                amount,
+                quoted: qi,
+                exVat: supp.exVat,
+                vat: supp.vat,
+                privyUserId: params.privyUserId,
+                markReconciled: params.markReconciled,
+              });
+              if (done) return done;
+            }
+          }
+          if (!settledToAr) {
             const why = decision.action === 'review' ? ' (' + decision.reason + ')' : '';
             return {
               ok: false,
@@ -1177,13 +1327,16 @@ export async function unallocateBankTransaction(params: {
   let voidedJournalId: number | null = null;
   const journalId = txn.matched_journal_id ? Number(txn.matched_journal_id) : null;
 
+  type UndoJe = { id: number; status: string | null; source: string | null; source_id: string | null; entry_number: string | null; metadata: unknown };
+  let je: UndoJe | null = null;
   if (journalId && Number.isFinite(journalId)) {
-    const { data: je } = await supabase
+    const { data: jeRow } = await supabase
       .from('journal_entries')
-      .select('id, status, source, source_id')
+      .select('id, status, source, source_id, entry_number, metadata')
       .eq('id', journalId)
       .eq('profile_id', params.profileId)
       .maybeSingle();
+    je = (jeRow as UndoJe | null) ?? null;
 
     if (je && String(je.status) === 'posted') {
       const reversed = await reversePostedJournal({
@@ -1201,6 +1354,23 @@ export async function unallocateBankTransaction(params: {
         };
       }
       voidedJournalId = reversed.journalId;
+    }
+  }
+  // A receipt that recognised a supplementary shop invoice also marked that shop invoice paid: undo that too.
+  const jeMeta = (je?.metadata || {}) as Record<string, unknown>;
+  const suppShopInvoiceId = jeMeta.shop_invoice_id ? String(jeMeta.shop_invoice_id) : '';
+  if (voidedJournalId && jeMeta.recognises_supplementary_shop_invoice && suppShopInvoiceId) {
+    try {
+      let del = supabase.from('shop_invoice_payments').delete().eq('invoice_id', suppShopInvoiceId);
+      if (je?.entry_number) del = del.like('note', '%(' + String(je.entry_number) + ')%');
+      await del;
+      await supabase
+        .from('shop_invoices')
+        .update({ status: 'unpaid', amount_paid_cents: 0, paid_at: null })
+        .eq('id', suppShopInvoiceId)
+        .eq('status', 'paid');
+    } catch {
+      /* ledger reversal already posted */
     }
   }
 
