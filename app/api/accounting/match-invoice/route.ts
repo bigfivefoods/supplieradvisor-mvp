@@ -4,9 +4,11 @@ import {
   legacyPrivyFrom,
 } from '@/lib/auth/api-auth';
 import { matchBankToInvoice } from '@/lib/accounting/allocate';
+import { parseInvoiceMatchSource } from '@/lib/banking/invoice-match-identity';
 
 /**
- * POST { companyId, bankTxnId, invoiceId }
+ * POST { companyId, bankTxnId, invoiceId, invoiceSource?, invoiceNumber? }
+ * invoiceSource: 'invoices' | 'customer_invoices' — the table invoiceId came from.
  * One-click bank → invoice match (accounting invoices or CRM customer_invoices).
  */
 export async function POST(request: NextRequest) {
@@ -15,6 +17,18 @@ export async function POST(request: NextRequest) {
     const companyId = Number(body.companyId);
     const bankTxnId = body.bankTxnId;
     const invoiceId = Number(body.invoiceId);
+    const rawSource = body.invoiceSource ?? body.invoice_source;
+    const invoiceSource = parseInvoiceMatchSource(rawSource);
+    if (rawSource != null && rawSource !== '' && !invoiceSource) {
+      return NextResponse.json(
+        { error: "invoiceSource must be 'invoices' or 'customer_invoices'" },
+        { status: 400 }
+      );
+    }
+    const invoiceNumber =
+      typeof (body.invoiceNumber ?? body.invoice_number) === 'string'
+        ? String(body.invoiceNumber ?? body.invoice_number)
+        : null;
     if (
       !Number.isFinite(companyId) ||
       bankTxnId == null ||
@@ -45,6 +59,8 @@ export async function POST(request: NextRequest) {
         profileId: companyId,
         bankTxnId,
         invoiceId,
+        invoiceSource,
+        invoiceNumber,
         privyUserId: soft.userId,
       });
       if (!result.ok) {
@@ -60,6 +76,8 @@ export async function POST(request: NextRequest) {
       profileId: companyId,
       bankTxnId,
       invoiceId,
+      invoiceSource,
+      invoiceNumber,
       privyUserId: gate.userId,
     });
     if (!result.ok) {

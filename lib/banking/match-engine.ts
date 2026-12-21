@@ -19,12 +19,19 @@ import {
   learningBoost,
   type LearnedPattern,
 } from './learning';
+import {
+  findBooksTwin,
+  type CrmIdentityRow,
+  type InvoiceMatchSource,
+} from './invoice-match-identity';
 
 export type MatchSuggestion =
   | {
       kind: 'invoice';
       confidence: number; // 0–100
       invoice_id: number;
+      /** Which table invoice_id belongs to ('invoices' | 'customer_invoices'). */
+      invoice_source: InvoiceMatchSource;
       invoice_number: string | null;
       direction: string;
       counterparty: string | null;
@@ -81,6 +88,7 @@ type InvoiceLite = {
   status?: string | null;
   invoice_date?: string | null;
   due_date?: string | null;
+  invoice_source?: InvoiceMatchSource;
 };
 
 function norm(s: string | null | undefined): string {
@@ -216,6 +224,7 @@ export function scoreBankTransaction(
         kind: 'invoice',
         confidence,
         invoice_id: inv.id,
+        invoice_source: inv.invoice_source || 'invoices',
         invoice_number: inv.invoice_number || null,
         direction: String(inv.direction || expectedDir),
         counterparty: inv.counterparty_name || null,
@@ -412,45 +421,80 @@ export async function runAutoMatch(opts: AutoMatchOptions): Promise<AutoMatchRes
     allocation_status: t.allocation_status,
   }));
 
-  const { data: invRows } = await supabase
+  // `invoices` has `issue_date` (there is no `invoice_date` column). Selecting a
+  // missing column made this query fail silently, leaving only customer_invoices
+  // candidates whose ids were later resolved against `invoices`.
+  const booksSelect =
+    'id, invoice_number, direction, counterparty_name, total_amount, amount_paid, status, issue_date, due_date';
+  type BooksRow = {
+    id: number;
+    invoice_number?: string | null;
+    direction?: string | null;
+    counterparty_name?: string | null;
+    total_amount?: number | null;
+    amount_paid?: number | null;
+    status?: string | null;
+    issue_date?: string | null;
+    due_date?: string | null;
+  };
+  const isClosed = (st: unknown) =>
+    ['paid', 'void', 'cancelled', 'draft'].includes(String(st || '').toLowerCase());
+
+  const booksRes = await supabase
     .from('invoices')
-    .select(
-      'id, invoice_number, direction, counterparty_name, total_amount, amount_paid, status, invoice_date, due_date'
-    )
+    .select(booksSelect)
     .eq('profile_id', opts.companyId)
-    .in('status', ['sent', 'partial', 'overdue', 'open', 'issued']);
-
-  // Also pull non-paid if status filter too strict
-  let invoices: InvoiceLite[] = invRows || [];
-  if (!invoices.length) {
-    const { data: allInv } = await supabase
-      .from('invoices')
-      .select(
-        'id, invoice_number, direction, counterparty_name, total_amount, amount_paid, status, invoice_date, due_date'
-      )
-      .eq('profile_id', opts.companyId)
-      .limit(500);
-    invoices = (allInv || []).filter(
-      (i) => !['paid', 'void', 'cancelled', 'draft'].includes(String(i.status || '').toLowerCase())
-    );
+    .limit(5000);
+  const booksLoadFailed = !!booksRes.error;
+  if (booksRes.error) {
+    console.warn('[bank auto-match] invoices load failed', booksRes.error.message);
   }
+  const allBooks = ((booksRes.data || []) as BooksRow[]).map((r) => ({
+    ...r,
+    id: Number(r.id),
+  }));
+  const invoices: InvoiceLite[] = allBooks
+    .filter((i) => !isClosed(i.status))
+    .map((i) => ({
+      id: i.id,
+      invoice_number: i.invoice_number ?? null,
+      direction: i.direction ?? null,
+      counterparty_name: i.counterparty_name ?? null,
+      total_amount: i.total_amount ?? null,
+      amount_paid: i.amount_paid ?? null,
+      status: i.status ?? null,
+      invoice_date: i.issue_date ? String(i.issue_date).slice(0, 10) : null,
+      due_date: i.due_date ? String(i.due_date).slice(0, 10) : null,
+      invoice_source: 'invoices' as const,
+    }));
 
-  // CRM AR: customer_invoices (trade-loop receivables) — auto-suggest bank ↔ AR
+  // CRM AR: customer_invoices (trade-loop receivables) — auto-suggest bank ↔ AR.
+  // A CRM invoice that is mirrored in the books is suggested as its books twin
+  // (invoice_source 'invoices'); only CRM-only invoices keep
+  // invoice_source 'customer_invoices'. CRM ids are never compared with
+  // invoices ids.
   try {
-    const { data: crmInv } = await supabase
+    const { data: crmInv, error: crmErr } = await supabase
       .from('customer_invoices')
       .select(
-        'id, invoice_number, customer_name, total_amount, amount_paid, status, issue_date, due_date, currency'
+        'id, invoice_number, customer_name, total_amount, amount_paid, status, issue_date, due_date, currency, metadata'
       )
       .eq('profile_id', opts.companyId)
       .in('status', ['sent', 'partial', 'overdue', 'viewed', 'unpaid', 'issued'])
       .limit(400);
-    const existingIds = new Set(invoices.map((i) => Number(i.id)));
+    if (crmErr) {
+      console.warn('[bank auto-match] customer_invoices load failed', crmErr.message);
+    }
     for (const row of crmInv || []) {
       const id = Number(row.id);
-      // Offset CRM ids into a high range only if colliding with accounting invoices
-      // Prefer raw id; match apply path handles customer_invoices via kind marker
-      if (existingIds.has(id)) continue;
+      const twin = booksLoadFailed
+        ? null
+        : findBooksTwin(row as CrmIdentityRow, allBooks);
+      if (twin) {
+        // Mirrored in the books: the books row is the candidate (if still open).
+        // If the twin is paid/void/closed, the invoice is not suggested.
+        continue;
+      }
       const total = Number(row.total_amount || 0);
       const paid = Number(row.amount_paid || 0);
       invoices.push({
@@ -470,8 +514,8 @@ export async function runAutoMatch(opts: AutoMatchOptions): Promise<AutoMatchRes
           ? String(row.issue_date).slice(0, 10)
           : null,
         due_date: row.due_date ? String(row.due_date).slice(0, 10) : null,
+        invoice_source: 'customer_invoices',
       });
-      existingIds.add(id);
     }
   } catch {
     /* customer_invoices optional */
@@ -504,13 +548,15 @@ export async function runAutoMatch(opts: AutoMatchOptions): Promise<AutoMatchRes
   };
 
   // Track invoices already claimed in this run
-  const claimedInvoices = new Set<number>();
+  const claimedInvoices = new Set<string>();
+  const claimKey = (s: { invoice_source?: InvoiceMatchSource; invoice_id: number }) =>
+    `${s.invoice_source || 'invoices'}:${s.invoice_id}`;
 
   for (const txn of txns) {
     let suggestions = scoreBankTransaction(txn, invoices, ruleRows, coa, learned);
     // Drop invoice suggestions already claimed
     suggestions = suggestions.filter(
-      (s) => s.kind !== 'invoice' || !claimedInvoices.has(s.invoice_id)
+      (s) => s.kind !== 'invoice' || !claimedInvoices.has(claimKey(s))
     );
 
     const best = suggestions[0];
@@ -577,6 +623,8 @@ export async function runAutoMatch(opts: AutoMatchOptions): Promise<AutoMatchRes
           profileId: opts.companyId,
           bankTxnId: txn.id,
           invoiceId: best.invoice_id,
+          invoiceSource: best.invoice_source || 'invoices',
+          invoiceNumber: best.invoice_number || null,
           privyUserId: opts.privyUserId,
         });
         if (!m.ok) {
@@ -590,7 +638,7 @@ export async function runAutoMatch(opts: AutoMatchOptions): Promise<AutoMatchRes
           });
           continue;
         }
-        claimedInvoices.add(best.invoice_id);
+        claimedInvoices.add(claimKey(best));
         result.applied++;
         result.results.push({
           bank_transaction_id: txn.id,

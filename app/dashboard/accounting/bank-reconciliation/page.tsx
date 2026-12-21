@@ -1212,6 +1212,8 @@ function Inner() {
           action: 'match_invoice',
           bank_transaction_id: showMatch.id,
           invoice_id: Number(matchInvoiceId),
+          // The manual dropdown lists accounting `invoices` only.
+          invoice_source: 'invoices',
         }),
       });
       const data = await res.json();

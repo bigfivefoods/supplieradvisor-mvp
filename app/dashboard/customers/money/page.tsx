@@ -301,6 +301,8 @@ function Inner() {
           companyId,
           bankTxnId: sug.bankTxnId,
           invoiceId: bankInvoiceId,
+          // Claim invoice ids are CRM customer_invoices ids.
+          invoiceSource: 'customer_invoices',
         }),
       }).catch(() => null);
       if (!res || !res.ok) {

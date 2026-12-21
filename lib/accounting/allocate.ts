@@ -1,5 +1,12 @@
 import { getSupabaseServer } from '@/lib/supabase/server-client';
 import {
+  findBooksTwin,
+  resolveInvoiceMatchTarget,
+  type CrmIdentityRow,
+  type IdentityRow,
+  type InvoiceMatchSource,
+} from '@/lib/banking/invoice-match-identity';
+import {
   decideQuotedShopInvoiceReceipt,
   decideSupplementaryShopInvoiceReceipt,
   directCogsAllocationBlocked,
@@ -1414,6 +1421,14 @@ export async function matchBankToInvoice(params: {
   invoiceId: number;
   privyUserId?: string | null;
   method?: string;
+  /**
+   * Which invoice table `invoiceId` belongs to. Auto-match suggestions and the
+   * CRM money hub send this so `invoices.id` and `customer_invoices.id` can
+   * never be cross-wired. Omitted = legacy behaviour (invoices first).
+   */
+  invoiceSource?: InvoiceMatchSource | null;
+  /** Optional invoice number of the intended invoice, verified before settling. */
+  invoiceNumber?: string | null;
 }): Promise<
   | { ok: true; paymentId: number }
   | { ok: false; error: string; status: number }
@@ -1438,15 +1453,66 @@ export async function matchBankToInvoice(params: {
     (txn.tx_date ? String(txn.tx_date).slice(0, 10) : null) ||
     new Date().toISOString().slice(0, 10);
 
-  const { data: inv } = await supabase
+  const { data: booksById } = await supabase
     .from('invoices')
     .select('*')
     .eq('id', params.invoiceId)
     .eq('profile_id', params.profileId)
     .maybeSingle();
 
-  // CRM AR path: customer_invoices (trade-loop receivables)
+  const source = params.invoiceSource ?? null;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let inv = booksById as any;
+
+  // Resolve the id inside the table it came from. `invoices.id` and
+  // `customer_invoices.id` are independent sequences and can collide.
+  if (source === 'customer_invoices' || (!source && !booksById) || (!source && params.invoiceNumber)) {
+    const { data: crmById } = await supabase
+      .from('customer_invoices')
+      .select('*')
+      .eq('id', params.invoiceId)
+      .eq('profile_id', params.profileId)
+      .maybeSingle();
+    let crmTwin: Record<string, unknown> | null = null;
+    if (crmById) {
+      crmTwin = await findBooksTwinForCrm(params.profileId, crmById as Record<string, unknown>);
+    }
+    const target = resolveInvoiceMatchTarget({
+      invoiceId: params.invoiceId,
+      source,
+      invoiceNumber: params.invoiceNumber ?? null,
+      books: (booksById as IdentityRow | null) ?? null,
+      crm: (crmById as CrmIdentityRow | null) ?? null,
+      crmTwin: (crmTwin as IdentityRow | null) ?? null,
+    });
+    if (!target.ok) return target;
+    if (target.source === 'customer_invoices') {
+      return matchBankToCrmInvoice(params, txn, txnDate);
+    }
+    if (crmTwin && Number(crmTwin.id) === target.id) {
+      inv = crmTwin;
+    } else if (booksById && Number((booksById as { id: number }).id) === target.id) {
+      inv = booksById as Record<string, unknown>;
+    } else {
+      inv = null;
+    }
+  } else {
+    const target = resolveInvoiceMatchTarget({
+      invoiceId: params.invoiceId,
+      source,
+      invoiceNumber: params.invoiceNumber ?? null,
+      books: (booksById as IdentityRow | null) ?? null,
+      crm: null,
+    });
+    if (!target.ok) return target;
+    inv = booksById as Record<string, unknown> | null;
+  }
+
+  // CRM AR path: customer_invoices (trade-loop receivables) — legacy only
   if (!inv) {
+    if (source === 'invoices') {
+      return { ok: false, error: 'Invoice not found', status: 404 };
+    }
     const crm = await matchBankToCrmInvoice(params, txn, txnDate);
     return crm;
   }
@@ -1561,6 +1627,25 @@ export async function matchBankToInvoice(params: {
   }
 
   return { ok: true, paymentId: payment.id };
+}
+
+/**
+ * Books (`invoices`) twin of a CRM customer_invoices row, if any.
+ */
+async function findBooksTwinForCrm(
+  profileId: number,
+  crm: Record<string, unknown>
+): Promise<Record<string, unknown> | null> {
+  const supabase = getSupabaseServer();
+  const { data } = await supabase
+    .from('invoices')
+    .select('*')
+    .eq('profile_id', profileId)
+    .eq('direction', 'receivable');
+  const rows = (data || []) as Record<string, unknown>[];
+  return findBooksTwin(crm as CrmIdentityRow, rows as unknown as IdentityRow[]) as
+    | Record<string, unknown>
+    | null;
 }
 
 /**
