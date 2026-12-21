@@ -9,6 +9,7 @@ import {
   applePaySetupSnapshot,
   registerPaystackApplePayDomains,
 } from '@/lib/billing/apple-pay-status';
+import { timingSafeSecretEqual } from '@/lib/auth/secret-compare';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -27,15 +28,14 @@ export async function GET(request: NextRequest) {
     request.headers.get('x-cron-secret') ||
     request.headers.get('authorization')?.replace(/^Bearer\s+/i, '') ||
     '';
-  const opsOk = Boolean(opsSecret) && provided === opsSecret;
+  const opsOk = Boolean(opsSecret) && timingSafeSecretEqual(provided, opsSecret);
 
   const snap = await applePaySetupSnapshot();
   const registerResults = wantRegister
     ? !opsOk
       ? [
           {
-            error:
-              'register requires Authorization: Bearer <CRON_SECRET> or x-cron-secret',
+            error: 'Unauthorized',
           },
         ]
       : !secret

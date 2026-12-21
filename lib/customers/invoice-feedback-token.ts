@@ -17,13 +17,26 @@ export type InvoiceFeedbackPayload = {
   exp: number;
 };
 
-function secret(): string {
+function isProd(): boolean {
   return (
+    process.env.NODE_ENV === 'production' ||
+    process.env.VERCEL_ENV === 'production'
+  );
+}
+
+function secret(): string {
+  const configured =
     process.env.INVOICE_FEEDBACK_SECRET ||
     process.env.DOC_SHARE_SECRET ||
     process.env.CRON_SECRET ||
-    'supplieradvisor-invoice-feedback-dev'
-  );
+    '';
+  if (configured) return configured;
+  if (isProd()) {
+    throw new Error(
+      'INVOICE_FEEDBACK_SECRET is required in production (or DOC_SHARE_SECRET / CRON_SECRET)'
+    );
+  }
+  return 'supplieradvisor-invoice-feedback-dev';
 }
 
 function allowLegacyFeedbackTokens(): boolean {
