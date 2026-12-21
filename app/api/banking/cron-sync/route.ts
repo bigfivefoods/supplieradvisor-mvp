@@ -1,6 +1,17 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseServer } from '@/lib/supabase/server-client';
 import {
+  assertCronSecret,
+  fail,
+  type AuthFail,
+  type AuthOk,
+} from '@/lib/auth/api-auth';
+import { matchesCronSecret } from '@/lib/auth/cron-secret';
+import {
+  AUTH_REQUIRED_CODE,
+  AUTH_REQUIRED_ERROR,
+} from '@/lib/auth/unauthorized-response';
+import {
   banklinkConfig,
   fetchBankLinkTransactions,
   fetchFnbTransactions,
@@ -18,37 +29,34 @@ import {
  * GET/POST /api/banking/cron-sync
  *
  * Scheduled sync of all active bank_connections (Vercel Cron).
- * Auth: Authorization: Bearer $CRON_SECRET  (or x-cron-secret header)
+ * Auth: Authorization: Bearer $CRON_SECRET  (or x-cron-secret header),
+ * checked with the shared assertCronSecret gate.
  *
  * Optional: ?companyId=123 to scope to one company.
+ *
+ * Cron auth via the shared gate (constant-time compare, normalized 401).
+ * BANK_CRON_SECRET stays supported only as an alias when CRON_SECRET is unset,
+ * compared in constant time, with the same normalized 401 body.
  */
-async function runCron(request: NextRequest) {
-  const cronSecret =
-    process.env.CRON_SECRET || process.env.BANK_CRON_SECRET || '';
-  const authHeader = request.headers.get('authorization') || '';
-  const bearer = authHeader.toLowerCase().startsWith('bearer ')
-    ? authHeader.slice(7).trim()
-    : '';
-  const headerSecret = (request.headers.get('x-cron-secret') || '').trim();
-  const isCron =
-    Boolean(cronSecret) &&
-    (bearer === cronSecret || headerSecret === cronSecret);
-
-  // Allow Vercel Cron which sends Authorization: Bearer <CRON_SECRET>
-  // Also allow when CRON_SECRET unset in dev with ?dev=1
-  const devOk =
-    process.env.NODE_ENV !== 'production' &&
-    request.nextUrl.searchParams.get('dev') === '1';
-
-  if (!isCron && !devOk) {
-    return NextResponse.json(
-      {
-        error: 'Unauthorized — set CRON_SECRET and send Authorization: Bearer <secret>',
-        code: 'AUTH_REQUIRED',
-      },
-      { status: 401 }
-    );
+function authorizeCron(request: NextRequest): AuthOk | AuthFail {
+  const alias = (process.env.BANK_CRON_SECRET || '').trim();
+  if (!process.env.CRON_SECRET && alias) {
+    const auth = request.headers.get('authorization') || '';
+    const header = (request.headers.get('x-cron-secret') || '').trim();
+    const bearer = auth.replace(/^Bearer\s+/i, '').trim();
+    const headerMatch = header.length > 0 && matchesCronSecret(header, alias);
+    const bearerMatch = bearer.length > 0 && matchesCronSecret(bearer, alias);
+    if (headerMatch || bearerMatch) {
+      return { ok: true, userId: 'cron:system', verified: true, emails: [] };
+    }
+    return fail(401, AUTH_REQUIRED_ERROR, AUTH_REQUIRED_CODE);
   }
+  return assertCronSecret(request);
+}
+
+async function runCron(request: NextRequest) {
+  const gate = authorizeCron(request);
+  if (!gate.ok) return gate.response;
 
   const scopedCompany = request.nextUrl.searchParams.get('companyId');
   const companyFilter =

@@ -13,6 +13,7 @@ import {
   type AuthOk,
 } from '@/lib/auth/api-auth';
 import { getCompanyMembership } from '@/lib/business/access';
+import { timingSafeSecretEqual } from '@/lib/auth/secret-compare';
 
 /** Local root id (avoid circular import with supply-chain-referral) */
 function getRootId(): number {
@@ -80,7 +81,10 @@ export async function requireReferralOps(
       request.headers.get('x-cron-secret') ||
       '';
     const bearer = auth.replace(/^Bearer\s+/i, '').trim();
-    if (bearer === opsSecret || header === opsSecret) {
+    if (
+      timingSafeSecretEqual(bearer, opsSecret) ||
+      timingSafeSecretEqual(header, opsSecret)
+    ) {
       return {
         ok: true,
         userId: 'ops:system',

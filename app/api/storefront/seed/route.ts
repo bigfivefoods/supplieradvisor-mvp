@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { seedBigFiveFoodsCatalog } from '@/lib/storefront/catalog';
 import { requireVerifiedUser } from '@/lib/auth/api-auth';
+import { timingSafeSecretEqual } from '@/lib/auth/secret-compare';
 
 /**
  * POST /api/storefront/seed
@@ -16,7 +17,7 @@ export async function POST(request: NextRequest) {
     const header = request.headers.get('x-storefront-seed-secret') || '';
     const body = await request.json().catch(() => ({}));
 
-    let authorized = Boolean(secret && header && header === secret);
+    let authorized = Boolean(secret && header && timingSafeSecretEqual(header, secret));
     if (!authorized) {
       // Allow verified user in non-production for local seed
       if (process.env.NODE_ENV !== 'production') {
