@@ -11,6 +11,7 @@ import {
   receiptQuotesRecognisedInvoice,
   type SettlementCandidate,
   decideQuotedShopInvoiceReceipt,
+  decideSupplementaryShopInvoiceReceipt,
 } from './one-sale-one-recognition';
 
 // Shop numbers in the spellings banks use
@@ -140,3 +141,24 @@ assert.equal(
 );
 
 console.log('one-sale-one-recognition: ok');
+
+// Supplementary shop invoice (INV-2026-0021, transport supplement to INV-2026-0019): unpaid, unrecognised, exact amount
+const supp = { shopNumber: 'INV-2026-0021', shopStatus: 'unpaid', isSupplementary: true, total: 11130.28, exVat: 9678.5, vat: 1451.78, liveRecognition: null };
+assert.deepEqual(decideSupplementaryShopInvoiceReceipt({ amount: 11130.28, invoices: [supp] }), {
+  action: 'recognise_supplement_from_receipt',
+  exVat: 9678.5,
+  vat: 1451.78,
+});
+// Not a supplementary invoice: unchanged behaviour (normal review path)
+assert.deepEqual(decideSupplementaryShopInvoiceReceipt({ amount: 11130.28, invoices: [{ ...supp, isSupplementary: false }] }), { action: 'not_applicable' });
+// Amount differs: review
+assert.equal(decideSupplementaryShopInvoiceReceipt({ amount: 11000, invoices: [supp] }).action, 'review');
+// Already paid: review
+assert.equal(decideSupplementaryShopInvoiceReceipt({ amount: 11130.28, invoices: [{ ...supp, shopStatus: 'paid' }] }).action, 'review');
+// Already recognised elsewhere: review
+assert.equal(decideSupplementaryShopInvoiceReceipt({ amount: 11130.28, invoices: [{ ...supp, liveRecognition: 'JE-09999' }] }).action, 'review');
+// Amounts do not add up: review
+assert.equal(decideSupplementaryShopInvoiceReceipt({ amount: 11130.28, invoices: [{ ...supp, exVat: 9000 }] }).action, 'review');
+// Several quoted invoices: not applicable
+assert.deepEqual(decideSupplementaryShopInvoiceReceipt({ amount: 11130.28, invoices: [supp, supp] }), { action: 'not_applicable' });
+console.log('supplementary shop invoice receipt: ok');

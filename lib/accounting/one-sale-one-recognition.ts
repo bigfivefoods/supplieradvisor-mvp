@@ -182,3 +182,45 @@ export function decideQuotedShopInvoiceReceipt(opts: {
   }
   return { action: 'review', reason: 'SupplierAdvisor® copy is ' + inv.crm.status };
 }
+
+export type SupplementaryShopInvoiceFacts = {
+  shopNumber: string;
+  shopStatus: string;
+  /** True when the shop invoice supplements another shop invoice (supplements_invoice_id set). */
+  isSupplementary: boolean;
+  total: number;
+  exVat: number;
+  vat: number;
+  liveRecognition: string | null;
+};
+
+export type SupplementaryShopInvoiceDecision =
+  | { action: 'recognise_supplement_from_receipt'; exVat: number; vat: number }
+  | { action: 'not_applicable' }
+  | { action: 'review'; reason: string };
+
+/**
+ * A receipt coded to Sales quotes a supplementary shop tax invoice (for example a transport invoice
+ * raised after the order invoice). Supplementary invoices are never synced into SupplierAdvisor® as
+ * their own receivable, so there is nothing to match them to. When the supplement itself is still unpaid,
+ * nothing has recognised it, the receipt equals its total and its amounts add up, the receipt recognises
+ * it: Dr bank (gross), Cr sales (ex VAT), Cr output VAT. Otherwise fall back to the normal review.
+ */
+export function decideSupplementaryShopInvoiceReceipt(opts: {
+  amount: number;
+  invoices: SupplementaryShopInvoiceFacts[];
+}): SupplementaryShopInvoiceDecision {
+  if (opts.invoices.length !== 1) return { action: 'not_applicable' };
+  const inv = opts.invoices[0];
+  if (!inv.isSupplementary) return { action: 'not_applicable' };
+  const status = String(inv.shopStatus || '').toLowerCase();
+  if (status !== 'unpaid') return { action: 'review', reason: 'supplementary invoice is ' + (status || 'not unpaid') };
+  if (inv.liveRecognition) return { action: 'review', reason: 'supplementary invoice already recognised by ' + inv.liveRecognition };
+  if (Math.abs(round2(opts.amount) - round2(inv.total)) >= 0.005) {
+    return { action: 'review', reason: 'receipt amount differs from the supplementary invoice total' };
+  }
+  if (inv.exVat < 0 || inv.vat < 0 || Math.abs(round2(inv.exVat + inv.vat) - round2(inv.total)) >= 0.005) {
+    return { action: 'review', reason: 'supplementary invoice amounts do not add up' };
+  }
+  return { action: 'recognise_supplement_from_receipt', exVat: round2(inv.exVat), vat: round2(inv.vat) };
+}
