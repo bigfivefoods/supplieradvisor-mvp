@@ -8,6 +8,7 @@ import { NextRequest } from 'next/server';
 import { GET as cronGet, POST as cronPost } from '../../app/api/banking/cron-sync/route';
 import { GET as applePayGet } from '../../app/api/system/apple-pay-domain-status/route';
 import { requireReferralOps } from '../billing/referral-controls';
+import { POST as storefrontSeedPost } from '../../app/api/storefront/seed/route';
 import { timingSafeSecretEqual } from './secret-compare';
 import {
   buildInvoiceFeedbackToken,
@@ -26,6 +27,11 @@ const ENV_KEYS = [
   'PAYSTACK_SECRET_KEY',
   'NODE_ENV',
   'VERCEL_ENV',
+  'STOREFRONT_SEED_SECRET',
+  'STOREFRONT_SEED_OPEN',
+  'SUPABASE_URL',
+  'NEXT_PUBLIC_SUPABASE_URL',
+  'SUPABASE_SERVICE_ROLE_KEY',
 ];
 
 function snapshotEnv(): Env {
@@ -209,6 +215,40 @@ async function main() {
       const src = readFileSync(f, 'utf8');
       assert.doesNotMatch(src, /===\s*opsSecret|opsSecret\s*===/, f);
     }
+
+    // 5. storefront seed secret
+    setEnv({
+      STOREFRONT_SEED_SECRET: 'brief130-storefront-seed',
+      NODE_ENV: 'production',
+      VERCEL_ENV: 'production',
+    });
+    const seedReq = (headers?: Record<string, string>) =>
+      new NextRequest('http://localhost/api/storefront/seed', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...(headers || {}) },
+        body: JSON.stringify({}),
+      });
+    for (const bad of [
+      undefined,
+      'brief130-storefront-see',
+      'brief130-storefront-seed-longer',
+      'wrong',
+    ]) {
+      const res = await storefrontSeedPost(
+        seedReq(bad === undefined ? undefined : { 'x-storefront-seed-secret': bad })
+      );
+      assert.equal(res.status, 401, 'storefront seed rejects ' + String(bad));
+    }
+    // Supabase env is unset here, so a request that passes auth stops at the
+    // missing-config error (500) and can never write anything.
+    const seedOk = await storefrontSeedPost(
+      seedReq({ 'x-storefront-seed-secret': 'brief130-storefront-seed' })
+    );
+    assert.notEqual(seedOk.status, 401, 'storefront seed accepts valid secret');
+    assert.match(await seedOk.text(), /SUPABASE/);
+    const seedSource = readFileSync('app/api/storefront/seed/route.ts', 'utf8');
+    assert.doesNotMatch(seedSource, /header === secret/);
+    assert.match(seedSource, /timingSafeSecretEqual\(header, secret\)/);
 
     // 4. invoice feedback token fails closed in production
     const build = () =>
