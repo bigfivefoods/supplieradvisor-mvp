@@ -1,6 +1,6 @@
 # Proposed correction: shop sales counted twice (10 Dec 2026)
 
-Big Five Foods (profile 102). **Nothing here has been run.** Dr Craig Muller must approve it first.
+Big Five Foods (profile 102). **Applied on 10 Dec 2026 (~07:45 SAST) with Dr Craig Muller's approval.** It created JE-01371 to JE-01387 (reversals, including the BQ68 void) and JE-01388 to JE-01391 (COGS reclasses). The Ranmore receipts are a separate dry run: see `2026-12-10-ranmore-receipts.md`.
 
 - Dry run (SELECT only): `docs/corrections/2026-12-10-shop-sale-double-count.dry-run.sql`
 - Apply script (dry run by default): `scripts/corrections/2026-12-10-shop-sale-double-count.ts`
