@@ -26,6 +26,7 @@ import {
   X,
   ChevronDown,
 } from 'lucide-react';
+import { stockNoteFromResponse } from '@/lib/inventory/sales-order-allocation';
 import { toast } from 'sonner';
 import { usePrivy } from '@privy-io/react-auth';
 import { getCanonicalUserId } from '@/lib/auth/identity';
@@ -1240,6 +1241,10 @@ function DocInner({
             ? 'Quotation updated'
             : `${cfg.title.slice(0, -1)} updated`
         );
+        if (type === 'order') {
+          const note = stockNoteFromResponse(data);
+          if (note) toast.warning(note, { duration: 10000 });
+        }
         resetForm();
         void load();
       } catch (e: unknown) {
@@ -1376,6 +1381,10 @@ function DocInner({
         }
       } else {
         toast.success(`${cfg.title.slice(0, -1)} created (${docCurrency})`);
+        if (type === 'order') {
+          const note = stockNoteFromResponse(data);
+          if (note) toast.warning(note, { duration: 10000 });
+        }
       }
       const { toastGoldenPathFromResponse } = await import(
         '@/lib/onboarding/toast-client'
@@ -1737,12 +1746,35 @@ function DocInner({
   };
 
   const setStatus = async (id: number, status: string) => {
-    const res = await fetch('/api/customers/docs', {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ type, id, status, companyId }),
-    });
-    if (res.ok) void load();
+    const send = (extra: Record<string, unknown> = {}) =>
+      fetch('/api/customers/docs', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type, id, status, companyId, ...extra }),
+      });
+    let res = await send();
+    let data = await res.json().catch(() => ({}));
+    if (res.status === 409 && data.code === 'STOCK_NOT_AVAILABLE') {
+      const already = window.confirm(
+        (data.error || 'Not enough physical stock to dispatch.') +
+          '\n\nOK only if these goods already left before stock was tracked (no stock will be deducted). Cancel to receive or count stock first.'
+      );
+      if (!already) {
+        toast.error(data.error || 'Not enough stock to dispatch');
+        return;
+      }
+      res = await send({ skipStockDeduction: true });
+      data = await res.json().catch(() => ({}));
+    }
+    if (!res.ok) {
+      toast.error(data.error || 'Status update failed');
+      return;
+    }
+    if (type === 'order') {
+      const note = stockNoteFromResponse(data);
+      if (note) toast.warning(note, { duration: 10000 });
+    }
+    void load();
   };
 
   /** Open real PDF (pdfkit) in a new tab — also works as download. */

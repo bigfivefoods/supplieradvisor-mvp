@@ -10,6 +10,8 @@ on:
       - 'supabase/rollbacks/20261211_stock_allocation_rollback.sql'
       - 'supabase/tests/stock-allocation/**'
       - 'lib/inventory/allocation*.ts'
+      - 'lib/inventory/sales-order-allocation*.ts'
+      - 'app/api/customers/docs/route.ts'
       - 'lib/bfg-shop-sync/**'
       - '.github/workflows/stock-allocation-sql.yml'
   workflow_dispatch:
@@ -50,6 +52,7 @@ jobs:
       - run: |
           set -euo pipefail
           npx --yes tsx lib/inventory/allocation.test.ts
+          npx --yes tsx lib/inventory/sales-order-allocation.test.ts
           npx --yes tsx lib/bfg-shop-sync/shop-order-stock.test.ts
           npx --yes tsx lib/bfg-shop-sync/bfg-shop-sync.test.ts
           npx --yes tsx lib/inventory/post-stock.test.ts
