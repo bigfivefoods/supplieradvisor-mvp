@@ -8,6 +8,7 @@ import { missingSchemaColumn } from '@/lib/customers/schema-column';
 import { docNumber } from '@/lib/customers/documents';
 import { postStock } from '@/lib/inventory/post-stock';
 import { allocateLine, dispatchLine, releaseLine } from '@/lib/inventory/allocation';
+import { postCogsOnDispatch } from '@/lib/accounting/cogs-dispatch';
 import type {
   BooksPort,
   StockPort,
@@ -438,6 +439,10 @@ export function createStockPort(): StockPort {
       const res = await postStock(
         p.action === 'issue' ? { ...base, movementType: 'issue' } : { ...base, movementType: 'return' }
       );
+      if (res.ok && p.action === 'issue' && !res.idempotent_replay && res.movement_id) {
+        const c = await postCogsOnDispatch({ profileId: p.profileId, movementId: res.movement_id, createdBy: p.createdBy });
+        if (!c.ok) console.error('[cogs-dispatch]', p.reference, c.error);
+      }
       return res.ok ? { ok: true, replay: res.idempotent_replay } : { ok: false, code: res.code, message: res.error };
     },
     async allocate(p) {
@@ -474,6 +479,11 @@ export function createStockPort(): StockPort {
         orderNumber: p.orderNumber,
         legacyIssueKey: p.legacyIssueKey,
       });
+      if (res.ok && !res.replay && res.movementId) {
+        // Cost out of inventory at dispatch (no-op unless COGS_AT_DISPATCH_PROFILE_IDS lists the company)
+        const c = await postCogsOnDispatch({ profileId: p.profileId, movementId: res.movementId, createdBy: p.actor });
+        if (!c.ok) console.error('[cogs-dispatch]', p.reference, c.error);
+      }
       return res.ok ? { ok: true, replay: res.replay } : { ok: false, code: res.code, message: res.message };
     },
   };
