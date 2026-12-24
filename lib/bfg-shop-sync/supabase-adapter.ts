@@ -391,7 +391,7 @@ export function createBooksPort(): BooksPort {
         .eq('profile_id', profileId)
         .eq('status', 'void');
     },
-    async settlePayment({ profileId, financeInvoice, paymentId, amount, paidAt, bankAccountId, createdBy }) {
+    async settlePayment({ profileId, financeInvoice, paymentId, amount, paidAt, bankAccountId, createdBy, paymentMethod }) {
       const { settleInvoicePayment } = await import('@/lib/accounting/invoice-gl');
       const r = await settleInvoicePayment({
         profileId,
@@ -401,6 +401,7 @@ export function createBooksPort(): BooksPort {
         paidAt,
         bankAccountId,
         createdBy,
+        paymentMethod,
       });
       return { ok: r.ok, error: r.error };
     },
