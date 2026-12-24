@@ -1,6 +1,10 @@
 # Input VAT catch-up, Big Five Foods™ (company 102), 10 Dec 2026
 
-**Status: dry run only. Nothing has been applied.** Applying it needs Dr Craig Muller's explicit approval.
+> **Applied 10 Dec 2026 with Craig's approval, as JE-01396 to JE-01403** (other suppliers R5,249.86 and the co-packer R65,052.63, each journal dated in its own VAT period). 1150 was then R132,524.61 and the FY net VAT payable R10,780.49.
+>
+> **Correction:** this note says fuel is zero-rated. That is wrong. Petrol and diesel are standard-rated in South Africa. Craig chose to claim the full fuel VAT (10 Dec 12:21), so the 16 fuel lines left out here (R989.19) were claimed by JE-01404 and JE-01405. See `2026-12-10-fuel-vat-catch-up.md`.
+
+**Status: the SQL below was the dry run. It was applied on 10 Dec 2026 (see the note above).**
 
 - Files: `2026-12-10-input-vat-catch-up.dry-run.sql` (ends in ROLLBACK) and `.apply.sql` (ends in COMMIT).
 - Tested on a throwaway Postgres only, by `lib/accounting/input-vat-catch-up.pg.test.ts`.
